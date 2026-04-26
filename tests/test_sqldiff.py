@@ -2324,3 +2324,85 @@ class TestMySQLDiffLoadNull:
             diff.load_null()
         assert diff.null[("public", "myapp_mymodel", "id")] is False
         assert diff.null[("public", "myapp_mymodel", "bio")] is True
+
+
+# ---- Tests for find_field_parameter_differ ----
+
+@pytest.mark.django_db
+class TestFindFieldParameterDiffer:
+    def _make_diff_with_marker(self):
+        diff = make_sqldiff()
+        diff.add_app_model_marker("myapp", "MyModel")
+        return diff
+
+    def _make_table_description(self, field_name):
+        # Minimal description tuple: (name, type_code, display_size, internal_size, precision, scale, null_ok)
+        return [(field_name, 12, None, 150, None, None, False)]
+
+    def test_skips_field_when_stripped_types_differ(self):
+        from django.contrib.auth.models import User
+        diff = self._make_diff_with_marker()
+        meta = User._meta
+        field = meta.get_field("username")
+        table_description = self._make_table_description(field.name)
+
+        with patch.object(diff, "get_field_model_type", return_value="varchar(150)"):
+            with patch.object(diff, "get_field_db_type", return_value="integer(11)"):
+                diff.find_field_parameter_differ(meta, table_description, "auth_user")
+
+        # stripped "varchar" != "integer" → continue, no field-parameter-differ added
+        diffs = diff.differences[0][2]
+        assert not any(d[0] == "field-parameter-differ" for d in diffs)
+
+    def test_calls_func_when_provided(self):
+        from django.contrib.auth.models import User
+        diff = self._make_diff_with_marker()
+        meta = User._meta
+        field = meta.get_field("username")
+        table_description = self._make_table_description(field.name)
+
+        func_called_with = []
+
+        def my_func(f, desc, model_type, db_type):
+            func_called_with.append((f, desc, model_type, db_type))
+            return model_type, db_type
+
+        with patch.object(diff, "get_field_model_type", return_value="varchar(150)"):
+            with patch.object(diff, "get_field_db_type", return_value="varchar(150)"):
+                diff.find_field_parameter_differ(meta, table_description, "auth_user", func=my_func)
+
+        # func should have been called with matching types
+        assert len(func_called_with) == 1
+        assert func_called_with[0][2] == "varchar(150)"
+        assert func_called_with[0][3] == "varchar(150)"
+
+    def test_check_constraint_parsed_from_db_type(self):
+        from django.contrib.auth.models import User
+        diff = self._make_diff_with_marker()
+        meta = User._meta
+        field = meta.get_field("username")
+        table_description = self._make_table_description(field.name)
+
+        # db_type contains " CHECK" — lines 771-772 are executed
+        with patch.object(diff, "get_field_model_type", return_value="integer"):
+            with patch.object(diff, "get_field_db_type", return_value="integer CHECK (value > 0)"):
+                diff.find_field_parameter_differ(meta, table_description, "auth_user")
+
+        # A field-parameter-differ should be recorded because model_check != db_check
+        diffs = diff.differences[0][2]
+        assert any(d[0] == "field-parameter-differ" for d in diffs)
+
+    def test_no_difference_when_types_match_and_no_check(self):
+        from django.contrib.auth.models import User
+        diff = self._make_diff_with_marker()
+        meta = User._meta
+        field = meta.get_field("username")
+        model_type = field.db_type(connection=connection)
+        table_description = self._make_table_description(field.name)
+
+        with patch.object(diff, "get_field_model_type", return_value=model_type):
+            with patch.object(diff, "get_field_db_type", return_value=model_type):
+                diff.find_field_parameter_differ(meta, table_description, "auth_user")
+
+        diffs = diff.differences[0][2]
+        assert not any(d[0] == "field-parameter-differ" for d in diffs)
