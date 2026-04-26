@@ -93,6 +93,9 @@ DJANGO_SETTINGS_MODULE = "tests.testapp.settings"
 norecursedirs = "venv* .tox .eggs build dist django_extensions.egg-info django_extensions/mongodb"
 addopts = "--doctest-modules --doctest-ignore-import-errors --nomigrations --cov=django_extensions --cov-report html --cov-report term"
 
+[tool.coverage.run]
+branch = true
+
 [tool.mypy]
 plugins = [ "mypy_django_plugin.main" ]
 
