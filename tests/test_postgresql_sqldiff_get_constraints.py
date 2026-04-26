@@ -190,3 +190,61 @@ class TestPostgresqlSQLDiffGetConstraints:
         assert result["pk_id"]["primary_key"] is True
         assert result["chk_amount"]["check"] is True
         assert result["idx_email"]["index"] is True
+
+
+class TestPostgresqlSQLDiffLoadConstraints:
+    def test_empty_result_leaves_check_constraints_empty(self):
+        diff = make_postgresql_diff()
+        diff.check_constraints = {}
+        with patch.object(diff, "sql_to_dict", return_value=[]):
+            diff.load_constraints()
+        assert diff.check_constraints == {}
+
+    def test_check_constraint_is_stored(self):
+        diff = make_postgresql_diff()
+        diff.check_constraints = {}
+        row = {
+            "nspname": "public",
+            "relname": "myapp_order",
+            "attname": "amount",
+            "pg_get_constraintdef": "CHECK (amount > 0)",
+        }
+        with patch.object(diff, "sql_to_dict", return_value=[row]):
+            diff.load_constraints()
+        key = ("public", "myapp_order", "amount")
+        assert key in diff.check_constraints
+        assert diff.check_constraints[key] is row
+
+    def test_non_check_constraint_is_not_stored(self):
+        diff = make_postgresql_diff()
+        diff.check_constraints = {}
+        row = {
+            "nspname": "public",
+            "relname": "myapp_order",
+            "attname": "user_id",
+            "pg_get_constraintdef": "FOREIGN KEY (user_id) REFERENCES auth_user(id)",
+        }
+        with patch.object(diff, "sql_to_dict", return_value=[row]):
+            diff.load_constraints()
+        assert diff.check_constraints == {}
+
+    def test_mixed_rows_only_check_constraints_stored(self):
+        diff = make_postgresql_diff()
+        diff.check_constraints = {}
+        check_row = {
+            "nspname": "public",
+            "relname": "myapp_order",
+            "attname": "amount",
+            "pg_get_constraintdef": "CHECK (amount > 0)",
+        }
+        fk_row = {
+            "nspname": "public",
+            "relname": "myapp_order",
+            "attname": "user_id",
+            "pg_get_constraintdef": "FOREIGN KEY (user_id) REFERENCES auth_user(id)",
+        }
+        with patch.object(diff, "sql_to_dict", return_value=[check_row, fk_row]):
+            diff.load_constraints()
+        assert len(diff.check_constraints) == 1
+        key = ("public", "myapp_order", "amount")
+        assert key in diff.check_constraints
