@@ -2044,3 +2044,63 @@ class TestMySQLDiffLoadAutoIncrement:
             diff.load_auto_increment()
         assert ("myapp_mymodel", "id") in diff.auto_increment
         assert ("myapp_mymodel", "seq") in diff.auto_increment
+
+
+# ---- Tests for MySQLDiff.load_unsigned ----
+
+class TestMySQLDiffLoadUnsigned:
+    """Tests targeting uncovered lines in MySQLDiff.load_unsigned (lines 1061-1074)."""
+
+    def _make_diff(self):
+        diff = make_mysql_diff()
+        diff.unsigned = set()
+        return diff
+
+    def test_empty_db_tables_does_not_modify_unsigned(self):
+        diff = self._make_diff()
+        diff.db_tables = []
+        with patch.object(diff, "sql_to_dict") as mock_sql:
+            diff.load_unsigned()
+        mock_sql.assert_not_called()
+        assert diff.unsigned == set()
+
+    def test_single_table_no_unsigned_columns(self):
+        diff = self._make_diff()
+        diff.db_tables = ["myapp_mymodel"]
+        with patch.object(diff, "sql_to_dict", return_value=[]):
+            diff.load_unsigned()
+        assert diff.unsigned == set()
+
+    def test_single_table_with_unsigned_column(self):
+        diff = self._make_diff()
+        diff.db_tables = ["myapp_mymodel"]
+        with patch.object(diff, "sql_to_dict", return_value=[{"column_name": "age"}]):
+            diff.load_unsigned()
+        assert ("public", "myapp_mymodel", "age") in diff.unsigned
+
+    def test_multiple_tables_with_unsigned_columns(self):
+        diff = self._make_diff()
+        diff.db_tables = ["table_a", "table_b"]
+        results = {
+            "table_a": [{"column_name": "count"}],
+            "table_b": [{"column_name": "score"}],
+        }
+
+        def mock_sql(query, params):
+            return results[params[0]]
+
+        with patch.object(diff, "sql_to_dict", side_effect=mock_sql):
+            diff.load_unsigned()
+        assert ("public", "table_a", "count") in diff.unsigned
+        assert ("public", "table_b", "score") in diff.unsigned
+
+    def test_table_with_multiple_unsigned_columns(self):
+        diff = self._make_diff()
+        diff.db_tables = ["myapp_mymodel"]
+        with patch.object(diff, "sql_to_dict", return_value=[
+            {"column_name": "age"},
+            {"column_name": "quantity"},
+        ]):
+            diff.load_unsigned()
+        assert ("public", "myapp_mymodel", "age") in diff.unsigned
+        assert ("public", "myapp_mymodel", "quantity") in diff.unsigned
