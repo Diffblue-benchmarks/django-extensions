@@ -1039,3 +1039,198 @@ class TestCommandExecute:
         written = mock_write.call_args[0][0]
         assert "CommandError" in written
         assert "no stderr" in written
+
+
+# ---- Tests for Command.handle ----
+
+def make_handle_options(**overrides):
+    defaults = {
+        "app_label": [],
+        "all_applications": False,
+        "dense_output": False,
+        "only_existing": True,
+        "include_proxy_models": False,
+        "include_defaults": False,
+        "sql": True,
+        "migrate_for_tests": False,
+    }
+    defaults.update(overrides)
+    return defaults
+
+
+class TestCommandHandle:
+    def test_handle_raises_on_dummy_engine(self):
+        from django.core.management import CommandError
+        cmd = Command()
+        options = make_handle_options(all_applications=True)
+        with patch("django.conf.settings") as mock_settings:
+            mock_settings.DATABASES = {"default": {"ENGINE": "dummy"}}
+            with pytest.raises(CommandError, match="DATABASE_ENGINE"):
+                cmd.handle(**options)
+
+    def test_handle_raises_when_no_app_labels_and_not_all(self):
+        from django.core.management import CommandError
+        cmd = Command()
+        options = make_handle_options(all_applications=False, app_label=[])
+        with pytest.raises(CommandError, match="Enter at least one appname"):
+            cmd.handle(**options)
+
+    @pytest.mark.django_db
+    def test_handle_all_applications_runs_successfully(self):
+        cmd = Command()
+        options = make_handle_options(all_applications=True)
+        sqldiff_mock = MagicMock()
+        sqldiff_mock.has_differences = 0
+        with patch(
+            "django_extensions.management.commands.sqldiff.DATABASE_SQLDIFF_CLASSES",
+            {"sqlite3": MagicMock(return_value=sqldiff_mock)},
+        ):
+            cmd.handle(**options)
+        assert cmd.exit_code == 0
+
+    @pytest.mark.django_db
+    def test_handle_valid_app_label_list(self):
+        cmd = Command()
+        options = make_handle_options(all_applications=False, app_label=["auth"])
+        sqldiff_mock = MagicMock()
+        sqldiff_mock.has_differences = 1
+        with patch(
+            "django_extensions.management.commands.sqldiff.DATABASE_SQLDIFF_CLASSES",
+            {"sqlite3": MagicMock(return_value=sqldiff_mock)},
+        ):
+            cmd.handle(**options)
+        assert cmd.exit_code == 1
+
+    @pytest.mark.django_db
+    def test_handle_valid_app_label_string_wrapped_to_list(self):
+        cmd = Command()
+        # app_label as a string (non-list)
+        options = make_handle_options(all_applications=False, app_label="auth")
+        sqldiff_mock = MagicMock()
+        sqldiff_mock.has_differences = 0
+        with patch(
+            "django_extensions.management.commands.sqldiff.DATABASE_SQLDIFF_CLASSES",
+            {"sqlite3": MagicMock(return_value=sqldiff_mock)},
+        ):
+            cmd.handle(**options)
+
+    def test_handle_raises_when_no_models_found(self):
+        from django.core.management import CommandError
+        cmd = Command()
+        options = make_handle_options(all_applications=False, app_label=["auth"])
+        mock_app_config = MagicMock()
+        mock_app_config.get_models.return_value = []
+        with patch("django_extensions.management.commands.sqldiff.apps.get_app_config", return_value=mock_app_config):
+            with pytest.raises(CommandError, match="no models founds"):
+                cmd.handle(**options)
+
+    @pytest.mark.django_db
+    def test_handle_migrate_for_tests_calls_call_command(self):
+        cmd = Command()
+        options = make_handle_options(all_applications=False, app_label=["auth"], migrate_for_tests=True)
+        sqldiff_mock = MagicMock()
+        sqldiff_mock.has_differences = 0
+        with patch(
+            "django_extensions.management.commands.sqldiff.DATABASE_SQLDIFF_CLASSES",
+            {"sqlite3": MagicMock(return_value=sqldiff_mock)},
+        ):
+            with patch("django_extensions.management.commands.sqldiff.apps.get_app_config") as mock_get_app_config:
+                mock_app_config = MagicMock()
+                mock_app_config.get_models.return_value = [MagicMock()]
+                mock_get_app_config.return_value = mock_app_config
+                with patch("django.core.management.call_command") as mock_call_cmd:
+                    cmd.handle(**options)
+                    mock_call_cmd.assert_called_once()
+
+    @pytest.mark.django_db
+    def test_handle_engine_with_dot_stripped_to_last_part(self):
+        cmd = Command()
+        options = make_handle_options(all_applications=False, app_label=["auth"])
+        sqldiff_mock = MagicMock()
+        sqldiff_mock.has_differences = 0
+        captured_cls = {}
+
+        def capture_cls(app_models, opts, stdout, stderr):
+            captured_cls["instance"] = sqldiff_mock
+            return sqldiff_mock
+
+        cls_mock = MagicMock(side_effect=capture_cls)
+        with patch("django.conf.settings") as mock_settings:
+            mock_settings.DATABASES = {"default": {"ENGINE": "django.db.backends.sqlite3"}}
+            with patch(
+                "django_extensions.management.commands.sqldiff.DATABASE_SQLDIFF_CLASSES",
+                {"sqlite3": cls_mock},
+            ):
+                with patch("django_extensions.management.commands.sqldiff.apps.get_app_config") as mock_get_app_config:
+                    mock_app_config = MagicMock()
+                    mock_app_config.get_models.return_value = [MagicMock()]
+                    mock_get_app_config.return_value = mock_app_config
+                    cmd.handle(**options)
+        cls_mock.assert_called_once()
+
+    @pytest.mark.django_db
+    def test_handle_no_engine_uses_connection_module(self):
+        cmd = Command()
+        options = make_handle_options(all_applications=False, app_label=["auth"])
+        sqldiff_mock = MagicMock()
+        sqldiff_mock.has_differences = 0
+        cls_mock = MagicMock(return_value=sqldiff_mock)
+        # Use a MagicMock for DATABASE_SQLDIFF_CLASSES so .get() returns our mock class
+        mock_classes = MagicMock()
+        mock_classes.get.return_value = cls_mock
+        with patch("django.conf.settings") as mock_settings:
+            # Simulate settings without DATABASES so engine comes from connection module
+            mock_settings.configure_mock(spec=["DATABASE_ENGINE"])
+            mock_settings.DATABASE_ENGINE = ""
+            with patch(
+                "django_extensions.management.commands.sqldiff.DATABASE_SQLDIFF_CLASSES",
+                mock_classes,
+            ):
+                with patch("django_extensions.management.commands.sqldiff.apps.get_app_config") as mock_get_app_config:
+                    mock_app_config = MagicMock()
+                    mock_app_config.get_models.return_value = [MagicMock()]
+                    mock_get_app_config.return_value = mock_app_config
+                    cmd.handle(**options)
+        mock_classes.get.assert_called_once()
+
+    @pytest.mark.django_db
+    def test_handle_has_differences_false_sets_exit_code_0(self):
+        cmd = Command()
+        assert cmd.exit_code == 1
+        options = make_handle_options(all_applications=True)
+        sqldiff_mock = MagicMock()
+        sqldiff_mock.has_differences = 0
+        with patch(
+            "django_extensions.management.commands.sqldiff.DATABASE_SQLDIFF_CLASSES",
+            {"sqlite3": MagicMock(return_value=sqldiff_mock)},
+        ):
+            cmd.handle(**options)
+        assert cmd.exit_code == 0
+
+    @pytest.mark.django_db
+    def test_handle_has_differences_true_keeps_exit_code_1(self):
+        cmd = Command()
+        options = make_handle_options(all_applications=True)
+        sqldiff_mock = MagicMock()
+        sqldiff_mock.has_differences = 3
+        with patch(
+            "django_extensions.management.commands.sqldiff.DATABASE_SQLDIFF_CLASSES",
+            {"sqlite3": MagicMock(return_value=sqldiff_mock)},
+        ):
+            cmd.handle(**options)
+        assert cmd.exit_code == 1
+
+    @pytest.mark.django_db
+    def test_handle_calls_load_find_differences_print_diff(self):
+        cmd = Command()
+        options = make_handle_options(all_applications=True)
+        sqldiff_mock = MagicMock()
+        sqldiff_mock.has_differences = 0
+        with patch(
+            "django_extensions.management.commands.sqldiff.DATABASE_SQLDIFF_CLASSES",
+            {"sqlite3": MagicMock(return_value=sqldiff_mock)},
+        ):
+            cmd.handle(**options)
+        sqldiff_mock.load.assert_called_once()
+        sqldiff_mock.find_differences.assert_called_once()
+        sqldiff_mock.print_diff.assert_called_once()
