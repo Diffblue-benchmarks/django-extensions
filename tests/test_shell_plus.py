@@ -562,6 +562,19 @@ class TestCommandGetKernel:
             argv=[], user_ns=imported, connection_file="/tmp/kernel-1234.json"
         )
 
+    def test_get_kernel_old_ipython_version_prints_error_and_returns_none(self):
+        """Lines 190, 193: IPython version < 2 triggers error message and early return."""
+        cmd = Command()
+        mock_release = MagicMock()
+        mock_release.version_info = [1]
+        mock_ipython = MagicMock()
+        mock_ipython.release = mock_release
+
+        with patch.dict("sys.modules", {"IPython": mock_ipython, "IPython.release": mock_release}):
+            result = cmd.get_kernel({"connection_file": None})
+
+        assert result is None
+
 
 # ---------------------------------------------------------------------------
 # Command.get_bpython (ImportError path)
