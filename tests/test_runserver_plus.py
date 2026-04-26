@@ -1023,3 +1023,305 @@ def test_postmortem_prints_exception_info_to_stderr(postmortem_fn, capsys):
     captured = capsys.readouterr()
     assert "Exception occurred" in captured.err
     assert "ValueError" in captured.err
+
+
+# ---------------------------------------------------------------------------
+# Command.handle
+# ---------------------------------------------------------------------------
+
+_HANDLE_BASE_OPTS = {
+    "addrport": None,
+    "startup_messages": "always",
+    "pdb": False,
+    "ipdb": False,
+    "pm": False,
+    "use_ipv6": False,
+    "print_sql": False,
+    "truncate_sql": 0,
+    "print_sql_location": False,
+    "output_file": None,
+}
+
+
+def _run_handle(command, extra_opts=None, monkeypatch=None, env_patches=None):
+    """Call Command.handle with inner_run and cursordebugwrapper mocked."""
+    opts = {**_HANDLE_BASE_OPTS, **(extra_opts or {})}
+    with patch(f"{_RSP_MODULE}.monkey_patch_cursordebugwrapper"), \
+         patch(f"{_RSP_MODULE}.setup_logger"), \
+         patch.object(command, "inner_run"):
+        command.handle(**opts)
+
+
+# ── startup_messages variants ─────────────────────────────────────────────
+
+
+@pytest.mark.django_db
+def test_handle_startup_messages_reload_env_not_set(command, monkeypatch):
+    monkeypatch.delenv("RUNSERVER_PLUS_SHOW_MESSAGES", raising=False)
+    _run_handle(command, extra_opts={"startup_messages": "reload"})
+    assert command.show_startup_messages is None
+
+
+@pytest.mark.django_db
+def test_handle_startup_messages_reload_env_set(command, monkeypatch):
+    monkeypatch.setenv("RUNSERVER_PLUS_SHOW_MESSAGES", "1")
+    _run_handle(command, extra_opts={"startup_messages": "reload"})
+    assert command.show_startup_messages == "1"
+
+
+@pytest.mark.django_db
+def test_handle_startup_messages_once_env_not_set(command, monkeypatch):
+    monkeypatch.delenv("RUNSERVER_PLUS_SHOW_MESSAGES", raising=False)
+    _run_handle(command, extra_opts={"startup_messages": "once"})
+    assert command.show_startup_messages is True
+
+
+@pytest.mark.django_db
+def test_handle_startup_messages_once_env_set(command, monkeypatch):
+    monkeypatch.setenv("RUNSERVER_PLUS_SHOW_MESSAGES", "1")
+    _run_handle(command, extra_opts={"startup_messages": "once"})
+    assert command.show_startup_messages is False
+
+
+@pytest.mark.django_db
+def test_handle_startup_messages_never(command):
+    _run_handle(command, extra_opts={"startup_messages": "never"})
+    assert command.show_startup_messages is False
+
+
+@pytest.mark.django_db
+def test_handle_startup_messages_always(command):
+    _run_handle(command, extra_opts={"startup_messages": "always"})
+    assert command.show_startup_messages is True
+
+
+@pytest.mark.django_db
+def test_handle_sets_env_runserver_plus_show_messages(command, monkeypatch):
+    monkeypatch.delenv("RUNSERVER_PLUS_SHOW_MESSAGES", raising=False)
+    _run_handle(command)
+    assert os.environ.get("RUNSERVER_PLUS_SHOW_MESSAGES") == "1"
+
+
+# ── pdb/ipdb/pm with missing django_pdb ──────────────────────────────────
+
+
+@pytest.mark.django_db
+def test_handle_django_pdb_missing_no_flags_sets_pm_false(command):
+    with patch.dict(_sys_module.modules, {"django_pdb": None, "django_pdb.middleware": None}):
+        _run_handle(command, extra_opts={"pdb": False, "ipdb": False, "pm": False})
+
+
+@pytest.mark.django_db
+def test_handle_django_pdb_missing_pdb_flag_raises(command):
+    with patch(f"{_RSP_MODULE}.monkey_patch_cursordebugwrapper"), \
+         patch(f"{_RSP_MODULE}.setup_logger"), \
+         patch.object(command, "inner_run"):
+        with pytest.raises(CommandError, match="django-pdb is required"):
+            with patch.dict(_sys_module.modules, {"django_pdb": None, "django_pdb.middleware": None}):
+                command.handle(**{**_HANDLE_BASE_OPTS, "pdb": True})
+
+
+@pytest.mark.django_db
+def test_handle_django_pdb_missing_ipdb_flag_raises(command):
+    with patch(f"{_RSP_MODULE}.monkey_patch_cursordebugwrapper"), \
+         patch(f"{_RSP_MODULE}.setup_logger"), \
+         patch.object(command, "inner_run"):
+        with pytest.raises(CommandError, match="django-pdb is required"):
+            with patch.dict(_sys_module.modules, {"django_pdb": None, "django_pdb.middleware": None}):
+                command.handle(**{**_HANDLE_BASE_OPTS, "ipdb": True})
+
+
+@pytest.mark.django_db
+def test_handle_django_pdb_missing_pm_flag_raises(command):
+    with patch(f"{_RSP_MODULE}.monkey_patch_cursordebugwrapper"), \
+         patch(f"{_RSP_MODULE}.setup_logger"), \
+         patch.object(command, "inner_run"):
+        with pytest.raises(CommandError, match="django-pdb is required"):
+            with patch.dict(_sys_module.modules, {"django_pdb": None, "django_pdb.middleware": None}):
+                command.handle(**{**_HANDLE_BASE_OPTS, "pm": True})
+
+
+# ── pdb/ipdb with django_pdb available ───────────────────────────────────
+
+
+@pytest.mark.django_db
+def test_handle_pdb_option_sets_always_break(command):
+    fake_pdb_module = MagicMock()
+    fake_middleware_cls = MagicMock()
+    fake_pdb_module_middleware = MagicMock()
+    fake_pdb_module_middleware.PdbMiddleware = fake_middleware_cls
+
+    with override_settings(MIDDLEWARE=["django.middleware.common.CommonMiddleware"]), \
+         patch.dict(
+             _sys_module.modules,
+             {"django_pdb": fake_pdb_module, "django_pdb.middleware": fake_pdb_module_middleware},
+         ), patch(f"{_RSP_MODULE}.monkey_patch_cursordebugwrapper"), \
+         patch(f"{_RSP_MODULE}.setup_logger"), \
+         patch.object(command, "inner_run"):
+        command.handle(**{**_HANDLE_BASE_OPTS, "pdb": True})
+
+    assert fake_middleware_cls.always_break == "pdb"
+
+
+@pytest.mark.django_db
+def test_handle_ipdb_option_sets_always_break(command):
+    fake_pdb_module = MagicMock()
+    fake_middleware_cls = MagicMock()
+    fake_pdb_module_middleware = MagicMock()
+    fake_pdb_module_middleware.PdbMiddleware = fake_middleware_cls
+
+    with override_settings(MIDDLEWARE=["django.middleware.common.CommonMiddleware"]), \
+         patch.dict(
+             _sys_module.modules,
+             {"django_pdb": fake_pdb_module, "django_pdb.middleware": fake_pdb_module_middleware},
+         ), patch(f"{_RSP_MODULE}.monkey_patch_cursordebugwrapper"), \
+         patch(f"{_RSP_MODULE}.setup_logger"), \
+         patch.object(command, "inner_run"):
+        command.handle(**{**_HANDLE_BASE_OPTS, "ipdb": True})
+
+    assert fake_middleware_cls.always_break == "ipdb"
+
+
+# ── IPv6 support ──────────────────────────────────────────────────────────
+
+
+@pytest.mark.django_db
+def test_handle_use_ipv6_without_socket_support_raises(command):
+    with patch(f"{_RSP_MODULE}.monkey_patch_cursordebugwrapper"), \
+         patch(f"{_RSP_MODULE}.setup_logger"), \
+         patch.object(command, "inner_run"), \
+         patch(f"{_RSP_MODULE}.socket") as mock_socket:
+        mock_socket.has_ipv6 = False
+        with pytest.raises(CommandError, match="IPv6"):
+            command.handle(**{**_HANDLE_BASE_OPTS, "use_ipv6": True})
+
+
+# ── addrport parsing ──────────────────────────────────────────────────────
+
+
+@pytest.mark.django_db
+def test_handle_no_addrport_uses_default_port(command):
+    _run_handle(command, extra_opts={"addrport": None})
+    assert command.port == "8000"
+    assert command.addr == "127.0.0.1"
+
+
+@pytest.mark.django_db
+def test_handle_addrport_from_settings(command):
+    with override_settings(RUNSERVER_PLUS_SERVER_ADDRESS_PORT="9000"):
+        _run_handle(command, extra_opts={"addrport": None})
+    assert command.port == "9000"
+
+
+@pytest.mark.django_db
+def test_handle_addrport_port_only(command):
+    _run_handle(command, extra_opts={"addrport": "9090"})
+    assert command.port == "9090"
+    assert command.addr == "127.0.0.1"
+
+
+@pytest.mark.django_db
+def test_handle_addrport_ip_and_port(command):
+    _run_handle(command, extra_opts={"addrport": "192.168.1.1:7777"})
+    assert command.addr == "192.168.1.1"
+    assert command.port == "7777"
+
+
+@pytest.mark.django_db
+def test_handle_addrport_invalid_raises(command):
+    with patch(f"{_RSP_MODULE}.monkey_patch_cursordebugwrapper"), \
+         patch(f"{_RSP_MODULE}.setup_logger"), \
+         patch.object(command, "inner_run"):
+        with pytest.raises(CommandError, match="not a valid port number or address"):
+            command.handle(**{**_HANDLE_BASE_OPTS, "addrport": "not_valid!"})
+
+
+@pytest.mark.django_db
+def test_handle_addrport_invalid_port_raises(command):
+    with patch(f"{_RSP_MODULE}.monkey_patch_cursordebugwrapper"), \
+         patch(f"{_RSP_MODULE}.setup_logger"), \
+         patch.object(command, "inner_run"):
+        with pytest.raises(CommandError, match="not a valid port number"):
+            command.handle(**{**_HANDLE_BASE_OPTS, "addrport": "localhost:abc"})
+
+
+@pytest.mark.django_db
+def test_handle_addrport_ipv6_brackets(command):
+    _run_handle(command, extra_opts={"addrport": "[::1]:8080"})
+    assert command.addr == "::1"
+    assert command.port == "8080"
+    assert command.use_ipv6 is True
+    assert command._raw_ipv6 is True
+
+
+@pytest.mark.django_db
+def test_handle_addrport_fqdn_with_use_ipv6_raises(command):
+    with patch(f"{_RSP_MODULE}.monkey_patch_cursordebugwrapper"), \
+         patch(f"{_RSP_MODULE}.setup_logger"), \
+         patch.object(command, "inner_run"):
+        with pytest.raises(CommandError, match="not a valid IPv6 address"):
+            command.handle(**{**_HANDLE_BASE_OPTS, "addrport": "192.168.1.1:8080", "use_ipv6": True})
+
+
+@pytest.mark.django_db
+def test_handle_no_addr_with_ipv6_uses_ipv6_loopback(command):
+    _run_handle(command, extra_opts={"addrport": "8080", "use_ipv6": True})
+    assert command.addr == "::1"
+    assert command._raw_ipv6 is True
+
+
+# ── inner_run is called ───────────────────────────────────────────────────
+
+
+@pytest.mark.django_db
+def test_handle_calls_inner_run(command):
+    with patch(f"{_RSP_MODULE}.monkey_patch_cursordebugwrapper"), \
+         patch(f"{_RSP_MODULE}.setup_logger"), \
+         patch.object(command, "inner_run") as mock_inner:
+        command.handle(**_HANDLE_BASE_OPTS)
+    mock_inner.assert_called_once()
+
+
+# ── print_sql from settings ───────────────────────────────────────────────
+
+
+@pytest.mark.django_db
+def test_handle_print_sql_from_settings(command):
+    with override_settings(RUNSERVER_PLUS_PRINT_SQL=True):
+        with patch(f"{_RSP_MODULE}.monkey_patch_cursordebugwrapper") as mock_patch, \
+             patch(f"{_RSP_MODULE}.setup_logger"), \
+             patch.object(command, "inner_run"):
+            command.handle(**_HANDLE_BASE_OPTS)
+    mock_patch.assert_called_once()
+    call_kwargs = mock_patch.call_args[1]
+    assert call_kwargs["print_sql"] is True
+
+
+@pytest.mark.django_db
+def test_handle_print_sql_from_option(command):
+    with patch(f"{_RSP_MODULE}.monkey_patch_cursordebugwrapper") as mock_patch, \
+         patch(f"{_RSP_MODULE}.setup_logger"), \
+         patch.object(command, "inner_run"):
+        command.handle(**{**_HANDLE_BASE_OPTS, "print_sql": True})
+    call_kwargs = mock_patch.call_args[1]
+    assert call_kwargs["print_sql"] is True
+
+
+@pytest.mark.django_db
+def test_handle_truncate_sql_zero_means_none(command):
+    with patch(f"{_RSP_MODULE}.monkey_patch_cursordebugwrapper") as mock_patch, \
+         patch(f"{_RSP_MODULE}.setup_logger"), \
+         patch.object(command, "inner_run"):
+        command.handle(**{**_HANDLE_BASE_OPTS, "truncate_sql": 0})
+    call_kwargs = mock_patch.call_args[1]
+    assert call_kwargs["truncate"] is None
+
+
+@pytest.mark.django_db
+def test_handle_truncate_sql_nonzero_passed_through(command):
+    with patch(f"{_RSP_MODULE}.monkey_patch_cursordebugwrapper") as mock_patch, \
+         patch(f"{_RSP_MODULE}.setup_logger"), \
+         patch.object(command, "inner_run"):
+        command.handle(**{**_HANDLE_BASE_OPTS, "truncate_sql": 100})
+    call_kwargs = mock_patch.call_args[1]
+    assert call_kwargs["truncate"] == 100
