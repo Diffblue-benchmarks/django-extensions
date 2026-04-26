@@ -2104,3 +2104,74 @@ class TestMySQLDiffLoadUnsigned:
             diff.load_unsigned()
         assert ("public", "myapp_mymodel", "age") in diff.unsigned
         assert ("public", "myapp_mymodel", "quantity") in diff.unsigned
+
+
+# ---- Tests for MySQLDiff.load_null ----
+
+class TestMySQLDiffLoadNull:
+    """Tests targeting uncovered lines in MySQLDiff.load_null (lines 1046-1058)."""
+
+    def _make_diff(self):
+        diff = make_mysql_diff()
+        diff.null = {}
+        return diff
+
+    def test_empty_db_tables_does_not_call_sql(self):
+        diff = self._make_diff()
+        diff.db_tables = []
+        with patch.object(diff, "sql_to_dict") as mock_sql:
+            diff.load_null()
+        mock_sql.assert_not_called()
+        assert diff.null == {}
+
+    def test_single_table_no_columns(self):
+        diff = self._make_diff()
+        diff.db_tables = ["myapp_mymodel"]
+        with patch.object(diff, "sql_to_dict", return_value=[]):
+            diff.load_null()
+        assert diff.null == {}
+
+    def test_single_table_nullable_column(self):
+        diff = self._make_diff()
+        diff.db_tables = ["myapp_mymodel"]
+        with patch.object(diff, "sql_to_dict", return_value=[
+            {"column_name": "bio", "is_nullable": "YES"},
+        ]):
+            diff.load_null()
+        assert diff.null[("public", "myapp_mymodel", "bio")] is True
+
+    def test_single_table_non_nullable_column(self):
+        diff = self._make_diff()
+        diff.db_tables = ["myapp_mymodel"]
+        with patch.object(diff, "sql_to_dict", return_value=[
+            {"column_name": "name", "is_nullable": "NO"},
+        ]):
+            diff.load_null()
+        assert diff.null[("public", "myapp_mymodel", "name")] is False
+
+    def test_multiple_tables_populate_null(self):
+        diff = self._make_diff()
+        diff.db_tables = ["table_a", "table_b"]
+        results = {
+            "table_a": [{"column_name": "col1", "is_nullable": "YES"}],
+            "table_b": [{"column_name": "col2", "is_nullable": "NO"}],
+        }
+
+        def mock_sql(query, params):
+            return results[params[0]]
+
+        with patch.object(diff, "sql_to_dict", side_effect=mock_sql):
+            diff.load_null()
+        assert diff.null[("public", "table_a", "col1")] is True
+        assert diff.null[("public", "table_b", "col2")] is False
+
+    def test_table_with_multiple_columns(self):
+        diff = self._make_diff()
+        diff.db_tables = ["myapp_mymodel"]
+        with patch.object(diff, "sql_to_dict", return_value=[
+            {"column_name": "id", "is_nullable": "NO"},
+            {"column_name": "bio", "is_nullable": "YES"},
+        ]):
+            diff.load_null()
+        assert diff.null[("public", "myapp_mymodel", "id")] is False
+        assert diff.null[("public", "myapp_mymodel", "bio")] is True
