@@ -487,6 +487,144 @@ class TestFindModulesForScriptAppSubdir:
         assert mock_mod.run.call_count == 1
 
 
+class TestMyImportUncoveredBranches:
+    """Tests targeting uncovered lines 243-265, 272-273 in Command.handle (my_import closure)."""
+
+    def _run_with_import_error(self, cmd, script_dotted, find_spec_kwargs=None, **handle_kwargs):
+        """Run handle with ImportError on full module path; parent package import succeeds."""
+        parent = script_dotted.rsplit(".", 1)[0]
+
+        def fake_import(name, *args, **kwargs):
+            if name == parent:
+                return MagicMock()
+            elif name == script_dotted:
+                raise ImportError("simulated import error for %s" % script_dotted)
+            return _real_import_module(name, *args, **kwargs)
+
+        options = _make_handle_options(
+            script=[script_dotted],
+            noscripts=True,
+            infixtures=True,
+            **handle_kwargs,
+        )
+        fskw = find_spec_kwargs if find_spec_kwargs is not None else {"return_value": None}
+        with patch("django.apps.apps.get_app_configs", return_value=[]):
+            with patch("importlib.import_module", side_effect=fake_import):
+                with patch("importlib.util.find_spec", **fskw):
+                    cmd.handle(**options)
+
+    def test_import_error_find_spec_none_returns_false(self):
+        """Lines 246-247: ImportError + find_spec returns None → my_import returns False."""
+        cmd = Command()
+        with pytest.raises(CommandError):
+            self._run_with_import_error(
+                cmd, "fakepkg.myscript",
+                find_spec_kwargs={"return_value": None},
+                verbosity=0,
+            )
+        assert cmd.last_exit_code == 1
+
+    @override_settings(BASE_DIR="/tmp/nonexistent_base_xyz_abc")
+    def test_import_error_find_spec_raises_file_missing(self):
+        """Lines 248-254: find_spec raises Exception, file not found → returns False."""
+        cmd = Command()
+        with pytest.raises(CommandError):
+            self._run_with_import_error(
+                cmd, "fakepkg.myscript",
+                find_spec_kwargs={"side_effect": Exception("find_spec crashed")},
+                verbosity=0,
+            )
+        assert cmd.last_exit_code == 1
+
+    def test_import_error_silent_returns_false_silently(self):
+        """Lines 256-257: find_spec returns non-None, silent=True → returns False silently."""
+        cmd = Command()
+        cmd.running_tests = True
+        self._run_with_import_error(
+            cmd, "fakepkg.myscript",
+            find_spec_kwargs={"return_value": MagicMock()},
+            silent=True,
+        )
+        assert cmd.last_exit_code == 1
+
+    def test_import_error_show_traceback(self, capsys):
+        """Lines 258-259: not silent, show_traceback=True → traceback printed to stderr."""
+        cmd = Command()
+        with pytest.raises(CommandError):
+            self._run_with_import_error(
+                cmd, "fakepkg.myscript",
+                find_spec_kwargs={"return_value": MagicMock()},
+                verbosity=0,
+                no_traceback=False,
+            )
+        captured = capsys.readouterr()
+        assert "ImportError" in captured.err or "simulated import error" in captured.err
+
+    def test_import_error_verbose_prints_cannot_import(self, capsys):
+        """Lines 260-265: find_spec returns non-None, verbosity > 0, no_traceback → prints error."""
+        cmd = Command()
+        with pytest.raises(CommandError):
+            self._run_with_import_error(
+                cmd, "fakepkg.myscript",
+                find_spec_kwargs={"return_value": MagicMock()},
+                verbosity=1,
+                no_traceback=True,
+            )
+        captured = capsys.readouterr()
+        assert "Cannot import module" in captured.out
+
+    def test_module_without_run_not_collected(self):
+        """Module imported but has no run() → not collected (my_import returns None)."""
+        cmd = Command()
+        mock_mod_no_run = MagicMock(spec=["__name__"])
+        mock_mod_no_run.__name__ = "fakepkg.noscript"
+
+        def fake_import(name, *args, **kwargs):
+            if name == "fakepkg":
+                return MagicMock()
+            elif name == "fakepkg.noscript":
+                return mock_mod_no_run
+            return _real_import_module(name, *args, **kwargs)
+
+        with patch("django.apps.apps.get_app_configs", return_value=[]):
+            with patch("importlib.import_module", side_effect=fake_import):
+                options = _make_handle_options(
+                    script=["fakepkg.noscript"],
+                    noscripts=True,
+                    infixtures=True,
+                    verbosity=0,
+                )
+                with pytest.raises(CommandError):
+                    cmd.handle(**options)
+        assert cmd.last_exit_code == 1
+
+    def test_module_without_run_verbose_prints_message(self, capsys):
+        """Lines 272-273: module imported, no run(), verbosity > 1 → prints 'no run() function found'."""
+        cmd = Command()
+        mock_mod_no_run = MagicMock(spec=["__name__"])
+        mock_mod_no_run.__name__ = "fakepkg.noscript"
+
+        def fake_import(name, *args, **kwargs):
+            if name == "fakepkg":
+                return MagicMock()
+            elif name == "fakepkg.noscript":
+                return mock_mod_no_run
+            return _real_import_module(name, *args, **kwargs)
+
+        with patch("django.apps.apps.get_app_configs", return_value=[]):
+            with patch("importlib.import_module", side_effect=fake_import):
+                options = _make_handle_options(
+                    script=["fakepkg.noscript"],
+                    noscripts=True,
+                    infixtures=True,
+                    verbosity=2,
+                )
+                with pytest.raises(CommandError):
+                    cmd.handle(**options)
+        captured = capsys.readouterr()
+        assert "no run() function found" in captured.out
+
+
 class TestFindModulesForScriptSubdirImport:
     """Cover line 300: the else-branch subdir import when script has no dot."""
 
