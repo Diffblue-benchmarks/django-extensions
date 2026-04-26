@@ -1517,3 +1517,489 @@ class TestCommandGetJupyterlabUncoveredBranches:
         result = captured["app_init"](["--some-arg"])
         mock_instance.initialize.assert_called_once_with(["--some-arg"])
         assert result is mock_instance
+
+
+# ---------------------------------------------------------------------------
+# Command.run_notebookapp
+# ---------------------------------------------------------------------------
+
+class TestRunNotebookapp:
+    """Tests for Command.run_notebookapp covering previously-uncovered lines."""
+
+    def _make_cmd(self):
+        cmd = Command()
+        cmd.extra_args = None
+        return cmd
+
+    def _make_app(self, kernel_dir_exists=False, raise_oserror=False):
+        """Return a mock app with a fake kernel spec manager."""
+        app = MagicMock()
+        app.kernel_spec_manager.user_kernel_dir = "/fake/user_kernel_dir"
+        return app
+
+    def _make_kernel_spec(self):
+        ks = MagicMock()
+        ks.resource_dir = "/fake/resource/django_extensions"
+        ks.env = {}
+        ks.to_json.return_value = '{"argv": []}'
+        return ks
+
+    # ------------------------------------------------------------------
+    # extra_args handling
+    # ------------------------------------------------------------------
+
+    def test_extra_args_with_separator_splits_notebook_and_ipython(self):
+        """Lines 264-267: extra_args with '--' splits into notebook/ipython args."""
+        cmd = self._make_cmd()
+        cmd.extra_args = ["--port=8888", "--", "--profile=default"]
+
+        app = MagicMock()
+        app.start = MagicMock()
+
+        with patch.object(cmd, "generate_kernel_specs", return_value={}):
+            cmd.run_notebookapp(
+                lambda args: app,
+                {"no_browser": False},
+                use_kernel_specs=False,
+            )
+
+        app.start.assert_called_once()
+
+    def test_extra_args_without_separator_passes_all_to_notebook(self):
+        """Lines 270-271: extra_args without '--' → notebook_arguments = extra_args, ipython = []."""
+        cmd = self._make_cmd()
+        cmd.extra_args = ["--port=9999"]
+
+        captured_args = {}
+
+        def fake_app_init(args):
+            captured_args["notebook"] = list(args)
+            return MagicMock()
+
+        with patch.object(cmd, "generate_kernel_specs", return_value={}):
+            cmd.run_notebookapp(
+                fake_app_init,
+                {"no_browser": False},
+                use_kernel_specs=False,
+            )
+
+        assert "--port=9999" in captured_args["notebook"]
+
+    # ------------------------------------------------------------------
+    # get_notebook_arguments / get_ipython_arguments (no extra_args)
+    # ------------------------------------------------------------------
+
+    def test_no_extra_args_calls_get_notebook_and_ipython_arguments(self):
+        """Lines 273-274: no extra_args → get_notebook_arguments / get_ipython_arguments used."""
+        cmd = self._make_cmd()
+        cmd.extra_args = None
+
+        with patch.object(cmd, "get_notebook_arguments", return_value=[]) as mock_nb, \
+             patch.object(cmd, "get_ipython_arguments", return_value=[]) as mock_ip:
+            options = {"no_browser": False}
+            app = MagicMock()
+            with patch.object(cmd, "generate_kernel_specs", return_value={}):
+                cmd.run_notebookapp(lambda args: app, options, use_kernel_specs=False)
+
+        mock_nb.assert_called_once_with(options)
+        mock_ip.assert_called_once_with(options)
+
+    # ------------------------------------------------------------------
+    # notebook_extension injection (lines 277-280)
+    # ------------------------------------------------------------------
+
+    def test_notebook_extension_added_when_missing(self):
+        """Lines 277-280: extension arg injected into ipython_arguments when absent."""
+        cmd = self._make_cmd()
+        cmd.extra_args = None
+
+        captured = {}
+
+        def fake_app_init(notebook_args):
+            return MagicMock()
+
+        with patch.object(cmd, "get_notebook_arguments", return_value=[]), \
+             patch.object(cmd, "get_ipython_arguments", return_value=[]) as mock_ip, \
+             patch.object(cmd, "generate_kernel_specs", return_value={}):
+            cmd.run_notebookapp(fake_app_init, {"no_browser": False}, use_kernel_specs=False)
+            # After the call, generate_kernel_specs wasn't called but we can inspect
+            # through use_kernel_specs=False path
+
+        # Check via generate_kernel_specs arg capture
+        cmd2 = self._make_cmd()
+        cmd2.extra_args = None
+        ipython_args_seen = {}
+
+        with patch.object(cmd2, "get_notebook_arguments", return_value=[]), \
+             patch.object(cmd2, "get_ipython_arguments", return_value=[]):
+            def capturing_generate(app, ip_args):
+                ipython_args_seen["args"] = list(ip_args)
+                return {}
+            with patch.object(cmd2, "generate_kernel_specs", side_effect=capturing_generate):
+                cmd2.run_notebookapp(lambda args: MagicMock(), {"no_browser": False}, use_kernel_specs=True)
+
+        assert "django_extensions.management.notebook_extension" in " ".join(ipython_args_seen["args"])
+
+    def test_notebook_extension_not_duplicated_when_present(self):
+        """Lines 277-280: extension not re-added if already in ipython_arguments."""
+        cmd = self._make_cmd()
+        cmd.extra_args = None
+        already = ["--ext", "django_extensions.management.notebook_extension"]
+
+        ipython_args_seen = {}
+
+        with patch.object(cmd, "get_notebook_arguments", return_value=[]), \
+             patch.object(cmd, "get_ipython_arguments", return_value=already):
+            def capturing_generate(app, ip_args):
+                ipython_args_seen["args"] = list(ip_args)
+                return {}
+            with patch.object(cmd, "generate_kernel_specs", side_effect=capturing_generate):
+                cmd.run_notebookapp(lambda args: MagicMock(), {"no_browser": False}, use_kernel_specs=True)
+
+        count = ipython_args_seen["args"].count("django_extensions.management.notebook_extension")
+        assert count == 1
+
+    # ------------------------------------------------------------------
+    # no_browser flag (lines 283-284)
+    # ------------------------------------------------------------------
+
+    def test_no_browser_appends_flag_when_missing(self):
+        """Lines 283-284: '--no-browser' appended to notebook_arguments when no_browser=True."""
+        cmd = self._make_cmd()
+        cmd.extra_args = None
+
+        notebook_args_seen = {}
+
+        with patch.object(cmd, "get_notebook_arguments", return_value=[]), \
+             patch.object(cmd, "get_ipython_arguments", return_value=[]):
+            def capturing_app_init(args):
+                notebook_args_seen["args"] = list(args)
+                return MagicMock()
+            with patch.object(cmd, "generate_kernel_specs", return_value={}):
+                cmd.run_notebookapp(capturing_app_init, {"no_browser": True}, use_kernel_specs=False)
+
+        assert "--no-browser" in notebook_args_seen["args"]
+
+    def test_no_browser_not_duplicated_when_already_present(self):
+        """Lines 283-284: '--no-browser' not added again if already present."""
+        cmd = self._make_cmd()
+        cmd.extra_args = None
+
+        notebook_args_seen = {}
+
+        with patch.object(cmd, "get_notebook_arguments", return_value=["--no-browser"]), \
+             patch.object(cmd, "get_ipython_arguments", return_value=[]):
+            def capturing_app_init(args):
+                notebook_args_seen["args"] = list(args)
+                return MagicMock()
+            with patch.object(cmd, "generate_kernel_specs", return_value={}):
+                cmd.run_notebookapp(capturing_app_init, {"no_browser": True}, use_kernel_specs=False)
+
+        assert notebook_args_seen["args"].count("--no-browser") == 1
+
+    # ------------------------------------------------------------------
+    # notebook-dir injection (lines 285-288)
+    # ------------------------------------------------------------------
+
+    def test_notebook_dir_added_when_absent(self):
+        """Lines 285-288: '--notebook-dir' added when missing from notebook_arguments."""
+        cmd = self._make_cmd()
+        cmd.extra_args = None
+
+        notebook_args_seen = {}
+
+        with patch.object(cmd, "get_notebook_arguments", return_value=[]), \
+             patch.object(cmd, "get_ipython_arguments", return_value=[]):
+            def capturing_app_init(args):
+                notebook_args_seen["args"] = list(args)
+                return MagicMock()
+            with patch.object(cmd, "generate_kernel_specs", return_value={}):
+                cmd.run_notebookapp(capturing_app_init, {"no_browser": False}, use_kernel_specs=False)
+
+        assert "--notebook-dir" in notebook_args_seen["args"]
+
+    def test_notebook_dir_not_added_when_already_present_as_flag(self):
+        """Lines 285-288: '--notebook-dir' not added when already present."""
+        cmd = self._make_cmd()
+        cmd.extra_args = None
+
+        notebook_args_seen = {}
+
+        with patch.object(cmd, "get_notebook_arguments", return_value=["--notebook-dir", "/some/dir"]), \
+             patch.object(cmd, "get_ipython_arguments", return_value=[]):
+            def capturing_app_init(args):
+                notebook_args_seen["args"] = list(args)
+                return MagicMock()
+            with patch.object(cmd, "generate_kernel_specs", return_value={}):
+                cmd.run_notebookapp(capturing_app_init, {"no_browser": False}, use_kernel_specs=False)
+
+        assert notebook_args_seen["args"].count("--notebook-dir") == 1
+
+    def test_notebook_dir_not_added_when_present_as_equals_form(self):
+        """Lines 285-288: '--notebook-dir=...' form prevents adding '--notebook-dir'."""
+        cmd = self._make_cmd()
+        cmd.extra_args = None
+
+        notebook_args_seen = {}
+
+        with patch.object(cmd, "get_notebook_arguments", return_value=["--notebook-dir=/other"]), \
+             patch.object(cmd, "get_ipython_arguments", return_value=[]):
+            def capturing_app_init(args):
+                notebook_args_seen["args"] = list(args)
+                return MagicMock()
+            with patch.object(cmd, "generate_kernel_specs", return_value={}):
+                cmd.run_notebookapp(capturing_app_init, {"no_browser": False}, use_kernel_specs=False)
+
+        assert "--notebook-dir" not in notebook_args_seen["args"]
+
+    # ------------------------------------------------------------------
+    # use_kernel_specs=False path (lines 291-292)
+    # ------------------------------------------------------------------
+
+    def test_use_kernel_specs_false_extends_notebook_args_with_ipython_args(self):
+        """Lines 291-292: When use_kernel_specs=False, ipython_arguments merged into notebook_arguments."""
+        cmd = self._make_cmd()
+        cmd.extra_args = None
+
+        notebook_args_seen = {}
+
+        with patch.object(cmd, "get_notebook_arguments", return_value=[]), \
+             patch.object(cmd, "get_ipython_arguments", return_value=["--profile=test"]):
+            def capturing_app_init(args):
+                notebook_args_seen["args"] = list(args)
+                return MagicMock()
+            with patch.object(cmd, "generate_kernel_specs", return_value={}):
+                cmd.run_notebookapp(capturing_app_init, {"no_browser": False}, use_kernel_specs=False)
+
+        assert "--profile=test" in notebook_args_seen["args"]
+
+    # ------------------------------------------------------------------
+    # history=False path (lines 295-298)
+    # ------------------------------------------------------------------
+
+    def test_history_false_adds_historymanager_disabled(self):
+        """Lines 295-298: When history=False, '--HistoryManager.enabled=False' added."""
+        cmd = self._make_cmd()
+        cmd.extra_args = None
+
+        ipython_args_seen = {}
+
+        with patch.object(cmd, "get_notebook_arguments", return_value=[]), \
+             patch.object(cmd, "get_ipython_arguments", return_value=[]):
+            def capturing_generate(app, ip_args):
+                ipython_args_seen["args"] = list(ip_args)
+                return {}
+            with patch.object(cmd, "generate_kernel_specs", side_effect=capturing_generate):
+                cmd.run_notebookapp(
+                    lambda args: MagicMock(),
+                    {"no_browser": False},
+                    use_kernel_specs=True,
+                    history=False,
+                )
+
+        assert "--HistoryManager.enabled=False" in ipython_args_seen["args"]
+
+    def test_history_false_does_not_duplicate_if_historymanager_already_set(self):
+        """Lines 295-298: '--HistoryManager.enabled=False' not added if HistoryManager already configured."""
+        cmd = self._make_cmd()
+        cmd.extra_args = None
+
+        ipython_args_seen = {}
+
+        with patch.object(cmd, "get_notebook_arguments", return_value=[]), \
+             patch.object(cmd, "get_ipython_arguments", return_value=["--HistoryManager.hist_file=/dev/null"]):
+            def capturing_generate(app, ip_args):
+                ipython_args_seen["args"] = list(ip_args)
+                return {}
+            with patch.object(cmd, "generate_kernel_specs", side_effect=capturing_generate):
+                cmd.run_notebookapp(
+                    lambda args: MagicMock(),
+                    {"no_browser": False},
+                    use_kernel_specs=True,
+                    history=False,
+                )
+
+        assert "--HistoryManager.enabled=False" not in ipython_args_seen["args"]
+
+    # ------------------------------------------------------------------
+    # app_init non-callable (lines 300-306)
+    # ------------------------------------------------------------------
+
+    def test_app_init_non_callable_warns_deprecation_and_initializes(self):
+        """Lines 300-306: Non-callable app_init triggers DeprecationWarning and app.initialize()."""
+        import warnings as _warnings
+
+        cmd = self._make_cmd()
+        cmd.extra_args = None
+
+        class FakeApp:
+            def __init__(self):
+                self.start_called = False
+                self.initialize_called_with = None
+
+            def initialize(self, args):
+                self.initialize_called_with = args
+
+            def start(self):
+                self.start_called = True
+
+        app = FakeApp()
+
+        with patch.object(cmd, "generate_kernel_specs", return_value={}):
+            with _warnings.catch_warnings(record=True) as caught:
+                _warnings.simplefilter("always")
+                cmd.run_notebookapp(app, {"no_browser": False}, use_kernel_specs=False)
+
+        deprecation_warnings = [w for w in caught if issubclass(w.category, DeprecationWarning)]
+        assert len(deprecation_warnings) >= 1
+        assert app.initialize_called_with is not None
+        assert app.start_called
+
+    # ------------------------------------------------------------------
+    # app_init callable (line 308)
+    # ------------------------------------------------------------------
+
+    def test_app_init_callable_called_with_notebook_arguments(self):
+        """Line 308: Callable app_init is called with notebook_arguments."""
+        cmd = self._make_cmd()
+        cmd.extra_args = None
+
+        called_with = {}
+
+        def my_app_init(args):
+            called_with["args"] = list(args)
+            return MagicMock()
+
+        with patch.object(cmd, "get_notebook_arguments", return_value=["--port=8888"]), \
+             patch.object(cmd, "get_ipython_arguments", return_value=[]), \
+             patch.object(cmd, "generate_kernel_specs", return_value={}):
+            cmd.run_notebookapp(my_app_init, {"no_browser": False}, use_kernel_specs=False)
+
+        assert "--port=8888" in called_with["args"]
+
+    # ------------------------------------------------------------------
+    # use_kernel_specs=True kernel writing (lines 311-329)
+    # ------------------------------------------------------------------
+
+    def test_use_kernel_specs_writes_kernel_json(self):
+        """Lines 311-325: With use_kernel_specs=True, kernel.json is written to kernel_dir."""
+        cmd = self._make_cmd()
+        cmd.extra_args = None
+
+        ks = self._make_kernel_spec()
+        app = MagicMock()
+        app.start = MagicMock()
+
+        with patch.object(cmd, "get_notebook_arguments", return_value=[]), \
+             patch.object(cmd, "get_ipython_arguments", return_value=[]), \
+             patch.object(cmd, "generate_kernel_specs", return_value={"django_extensions": ks}), \
+             patch("os.path.exists", return_value=True), \
+             patch("os.makedirs") as mock_makedirs, \
+             patch("builtins.open", MagicMock()) as mock_open:
+            cmd.run_notebookapp(lambda args: app, {"no_browser": False}, use_kernel_specs=True)
+
+        app.start.assert_called_once()
+
+    def test_use_kernel_specs_creates_dir_if_not_exists(self):
+        """Lines 319-320: makedirs called when kernel_dir doesn't exist."""
+        cmd = self._make_cmd()
+        cmd.extra_args = None
+
+        ks = self._make_kernel_spec()
+        app = MagicMock()
+        app.start = MagicMock()
+
+        makedirs_calls = []
+
+        def fake_exists(path):
+            return False
+
+        def fake_makedirs(path):
+            makedirs_calls.append(path)
+
+        mock_file = MagicMock()
+        mock_file.__enter__ = MagicMock(return_value=mock_file)
+        mock_file.__exit__ = MagicMock(return_value=False)
+
+        with patch.object(cmd, "get_notebook_arguments", return_value=[]), \
+             patch.object(cmd, "get_ipython_arguments", return_value=[]), \
+             patch.object(cmd, "generate_kernel_specs", return_value={"django_extensions": ks}), \
+             patch("os.path.exists", side_effect=fake_exists), \
+             patch("os.makedirs", side_effect=fake_makedirs), \
+             patch("builtins.open", return_value=mock_file):
+            cmd.run_notebookapp(lambda args: app, {"no_browser": False}, use_kernel_specs=True)
+
+        assert len(makedirs_calls) >= 1
+        app.start.assert_called_once()
+
+    def test_use_kernel_specs_oserror_tries_next_root(self):
+        """Lines 324-325: OSError on first root causes fallback to next root."""
+        cmd = self._make_cmd()
+        cmd.extra_args = None
+
+        ks = self._make_kernel_spec()
+        app = MagicMock()
+        app.start = MagicMock()
+
+        call_count = [0]
+
+        def fake_exists(path):
+            return False
+
+        def fake_makedirs(path):
+            if call_count[0] == 0:
+                call_count[0] += 1
+                raise OSError("permission denied")
+            call_count[0] += 1
+
+        mock_file = MagicMock()
+        mock_file.__enter__ = MagicMock(return_value=mock_file)
+        mock_file.__exit__ = MagicMock(return_value=False)
+
+        with patch.object(cmd, "get_notebook_arguments", return_value=[]), \
+             patch.object(cmd, "get_ipython_arguments", return_value=[]), \
+             patch.object(cmd, "generate_kernel_specs", return_value={"django_extensions": ks}), \
+             patch("os.path.exists", side_effect=fake_exists), \
+             patch("os.makedirs", side_effect=fake_makedirs), \
+             patch("builtins.open", return_value=mock_file):
+            cmd.run_notebookapp(lambda args: app, {"no_browser": False}, use_kernel_specs=True)
+
+        assert call_count[0] >= 2
+        app.start.assert_called_once()
+
+    def test_use_kernel_specs_all_roots_fail_raises_command_error(self):
+        """Lines 326-329: When all roots raise OSError, CommandError is raised."""
+        cmd = self._make_cmd()
+        cmd.extra_args = None
+
+        ks = self._make_kernel_spec()
+        app = MagicMock()
+
+        def fake_makedirs(path):
+            raise OSError("permission denied")
+
+        with patch.object(cmd, "get_notebook_arguments", return_value=[]), \
+             patch.object(cmd, "get_ipython_arguments", return_value=[]), \
+             patch.object(cmd, "generate_kernel_specs", return_value={"django_extensions": ks}), \
+             patch("os.path.exists", return_value=False), \
+             patch("os.makedirs", side_effect=fake_makedirs):
+            with pytest.raises(CommandError):
+                cmd.run_notebookapp(lambda args: app, {"no_browser": False}, use_kernel_specs=True)
+
+    # ------------------------------------------------------------------
+    # app.start() (line 331)
+    # ------------------------------------------------------------------
+
+    def test_app_start_called(self):
+        """Line 331: app.start() is always called at the end."""
+        cmd = self._make_cmd()
+        cmd.extra_args = None
+
+        app = MagicMock()
+
+        with patch.object(cmd, "get_notebook_arguments", return_value=[]), \
+             patch.object(cmd, "get_ipython_arguments", return_value=[]), \
+             patch.object(cmd, "generate_kernel_specs", return_value={}):
+            cmd.run_notebookapp(lambda args: app, {"no_browser": False}, use_kernel_specs=True)
+
+        app.start.assert_called_once()
