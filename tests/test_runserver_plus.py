@@ -946,3 +946,80 @@ def test_inner_run_no_staticfiles_handler_when_not_debug(inner_run_cmd):
                     "insecure_serving": False,
                 })
     mock_static.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# postmortem closure (defined inside Command.handle when django_pdb is
+# importable and pm=True)
+# ---------------------------------------------------------------------------
+
+import sys as _sys_module
+
+_POSTMORTEM_HANDLE_OPTS = {
+    "addrport": None,
+    "startup_messages": "always",
+    "pdb": False,
+    "ipdb": False,
+    "pm": True,
+    "use_ipv6": False,
+    "print_sql": False,
+    "truncate_sql": 0,
+    "print_sql_location": False,
+    "output_file": None,
+}
+
+
+@pytest.fixture
+def postmortem_fn(command):
+    """Run Command.handle with mocked server startup to extract the postmortem closure."""
+    from django.views import debug as dvd
+
+    fake_pdb_module = MagicMock()
+    fake_pdb_middleware = MagicMock()
+    fake_pdb_middleware.PdbMiddleware = MagicMock()
+
+    original_handler = dvd.technical_500_response
+    with patch.dict(
+        _sys_module.modules,
+        {
+            "django_pdb": fake_pdb_module,
+            "django_pdb.middleware": fake_pdb_middleware,
+        },
+    ), patch(
+        f"{_RSP_MODULE}.monkey_patch_cursordebugwrapper",
+    ), patch.object(
+        command, "inner_run"
+    ):
+        command.handle(**_POSTMORTEM_HANDLE_OPTS)
+
+    captured = dvd.technical_500_response
+    dvd.technical_500_response = original_handler
+    return captured
+
+
+def test_postmortem_calls_pdb_post_mortem_when_no_ipdb(postmortem_fn):
+    mock_tb = MagicMock()
+    with patch(f"{_RSP_MODULE}.has_ipdb", return_value=False), patch(
+        "pdb.post_mortem"
+    ) as mock_pm:
+        postmortem_fn(MagicMock(), ValueError, ValueError("error"), mock_tb)
+    mock_pm.assert_called_once_with(mock_tb)
+
+
+def test_postmortem_calls_ipdb_post_mortem_when_ipdb_available(postmortem_fn):
+    mock_ipdb = MagicMock()
+    mock_tb = MagicMock()
+    with patch(f"{_RSP_MODULE}.has_ipdb", return_value=True), patch.dict(
+        _sys_module.modules, {"ipdb": mock_ipdb}
+    ):
+        postmortem_fn(MagicMock(), ValueError, ValueError("error"), mock_tb)
+    mock_ipdb.post_mortem.assert_called_once_with(mock_tb)
+
+
+def test_postmortem_prints_exception_info_to_stderr(postmortem_fn, capsys):
+    mock_tb = MagicMock()
+    with patch(f"{_RSP_MODULE}.has_ipdb", return_value=False), patch("pdb.post_mortem"):
+        postmortem_fn(MagicMock(), ValueError, ValueError("boom"), mock_tb)
+    captured = capsys.readouterr()
+    assert "Exception occurred" in captured.err
+    assert "ValueError" in captured.err
