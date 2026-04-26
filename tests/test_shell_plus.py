@@ -544,6 +544,32 @@ class TestCommandGetPtipython:
             result = cmd.get_ptipython({})
         assert isinstance(result, str)
 
+    def test_run_ptipython_calls_embed(self):
+        cmd = Command()
+        mock_embed = MagicMock()
+        mock_run_config = MagicMock()
+        mock_ptpython_repl = MagicMock()
+        mock_ptpython_repl.run_config = mock_run_config
+        mock_ptpython_ipython = MagicMock()
+        mock_ptpython_ipython.embed = mock_embed
+
+        options = {"vi_mode": True, "quiet_load": False, "dont_load": [], "imports": ""}
+
+        with patch.dict("sys.modules", {
+            "ptpython": MagicMock(),
+            "ptpython.repl": mock_ptpython_repl,
+            "ptpython.ipython": mock_ptpython_ipython,
+        }):
+            with patch("django_extensions.management.commands.shell_plus.import_objects", return_value={"obj": 1}) as mock_import:
+                run_fn = cmd.get_ptipython(options)
+                assert callable(run_fn)
+                run_fn()
+
+        mock_embed.assert_called_once()
+        call_kwargs = mock_embed.call_args[1]
+        assert call_kwargs["vi_mode"] is True
+        assert "history_filename" in call_kwargs
+
 
 # ---------------------------------------------------------------------------
 # Command.get_idle
