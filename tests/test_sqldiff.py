@@ -1277,3 +1277,177 @@ class TestCommandHandle:
         sqldiff_mock.load.assert_called_once()
         sqldiff_mock.find_differences.assert_called_once()
         sqldiff_mock.print_diff.assert_called_once()
+
+
+# ---- Tests for PostgresqlSQLDiff.get_field_db_type ----
+
+class TestPostgresqlSQLDiffGetFieldDbType:
+    """Tests targeting uncovered lines in PostgresqlSQLDiff.get_field_db_type."""
+
+    def _make_diff(self):
+        opts = make_options()
+        diff = PostgresqlSQLDiff([], opts, stdout=io.StringIO(), stderr=io.StringIO())
+        diff.check_constraints = {}
+        diff.differences = [("app", "Model", [])]
+        diff.unknown_db_fields = {}
+        return diff
+
+    def _make_description(self, name="col", type_code=23):
+        # DB-API cursor.description tuple: (name, type_code, display_size, internal_size, precision, scale, null_ok)
+        return (name, type_code, None, None, None, None, False)
+
+    def test_returns_none_when_super_returns_none(self):
+        diff = self._make_diff()
+        description = self._make_description()
+        from django_extensions.management.commands.sqldiff import SQLDiff
+        with patch.object(SQLDiff, "get_field_db_type", return_value=None):
+            result = diff.get_field_db_type(description, field=None, table_name=None)
+        assert result is None
+
+    def test_returns_db_type_unchanged_when_no_field(self):
+        diff = self._make_diff()
+        description = self._make_description()
+        from django_extensions.management.commands.sqldiff import SQLDiff
+        with patch.object(SQLDiff, "get_field_db_type", return_value="integer"):
+            result = diff.get_field_db_type(description, field=None, table_name=None)
+        assert result == "integer"
+
+    def test_array_field_returns_introspected_type(self):
+        diff = self._make_diff()
+        description = self._make_description()
+        field = MagicMock()
+        field.db_column = None
+        field.attname = "my_field"
+        field.primary_key = False
+        from django_extensions.management.commands.sqldiff import SQLDiff
+        with patch.object(SQLDiff, "get_field_db_type", return_value="integer[]"):
+            with patch.object(diff, "sql_to_dict", return_value=[{"type": "integer[]"}]):
+                result = diff.get_field_db_type(description, field=field, table_name="my_table")
+        assert result == "integer[]"
+
+    def test_array_field_replaces_character_varying_with_varchar(self):
+        diff = self._make_diff()
+        description = self._make_description()
+        field = MagicMock()
+        field.db_column = "my_col"
+        field.attname = "my_field"
+        field.primary_key = False
+        from django_extensions.management.commands.sqldiff import SQLDiff
+        with patch.object(SQLDiff, "get_field_db_type", return_value="character varying[]"):
+            with patch.object(diff, "sql_to_dict", return_value=[{"type": "character varying(255)[]"}]):
+                result = diff.get_field_db_type(description, field=field, table_name="my_table")
+        assert result == "varchar(255)[]"
+
+    def test_array_field_uses_db_column_as_attname(self):
+        diff = self._make_diff()
+        description = self._make_description()
+        field = MagicMock()
+        field.db_column = "custom_col"
+        field.primary_key = False
+        mock_sql = MagicMock(return_value=[{"type": "integer[]"}])
+        from django_extensions.management.commands.sqldiff import SQLDiff
+        with patch.object(SQLDiff, "get_field_db_type", return_value="integer[]"):
+            with patch.object(diff, "sql_to_dict", mock_sql):
+                diff.get_field_db_type(description, field=field, table_name="tbl")
+        call_args = mock_sql.call_args[0][1]
+        assert "custom_col" in call_args
+
+    def test_autofield_integer_becomes_serial(self):
+        from django.db.models.fields import AutoField
+        diff = self._make_diff()
+        description = self._make_description()
+        field = AutoField(primary_key=True)
+        # table_name=None so tablespace/attname branches are skipped
+        from django_extensions.management.commands.sqldiff import SQLDiff
+        with patch.object(SQLDiff, "get_field_db_type", return_value="integer"):
+            result = diff.get_field_db_type(description, field=field, table_name=None)
+        assert result == "serial"
+
+    def test_autofield_bigint_becomes_bigserial(self):
+        from django.db.models import BigAutoField
+        diff = self._make_diff()
+        description = self._make_description()
+        field = BigAutoField(primary_key=True)
+        # table_name=None so tablespace/attname branches are skipped
+        from django_extensions.management.commands.sqldiff import SQLDiff
+        with patch.object(SQLDiff, "get_field_db_type", return_value="bigint"):
+            result = diff.get_field_db_type(description, field=field, table_name=None)
+        assert result == "bigserial"
+
+    def test_non_autofield_primary_key_unchanged(self):
+        diff = self._make_diff()
+        description = self._make_description()
+        field = MagicMock(spec=[])
+        field.primary_key = True
+        field.db_tablespace = ""
+        field.db_column = None
+        field.attname = "some_id"
+        from django_extensions.management.commands.sqldiff import SQLDiff
+        with patch.object(SQLDiff, "get_field_db_type", return_value="integer"):
+            result = diff.get_field_db_type(description, field=field, table_name="tbl")
+        assert result == "integer"
+
+    def test_check_constraint_appended_to_db_type(self):
+        diff = self._make_diff()
+        description = self._make_description()
+        field = MagicMock(spec=[])
+        field.primary_key = False
+        field.db_tablespace = "public"
+        field.db_column = None
+        field.attname = "value"
+        diff.check_constraints = {
+            ("public", "my_table", "value"): {"pg_get_constraintdef": "CHECK (value > 0)"},
+        }
+        from django_extensions.management.commands.sqldiff import SQLDiff
+        with patch.object(SQLDiff, "get_field_db_type", return_value="integer"):
+            result = diff.get_field_db_type(description, field=field, table_name="my_table")
+        assert result.startswith("integer")
+        assert "CHECK" in result
+
+    def test_empty_tablespace_defaults_to_public(self):
+        diff = self._make_diff()
+        description = self._make_description()
+        field = MagicMock(spec=[])
+        field.primary_key = False
+        field.db_tablespace = ""
+        field.db_column = None
+        field.attname = "col"
+        diff.check_constraints = {
+            ("public", "tbl", "col"): {"pg_get_constraintdef": "CHECK (col > 0)"},
+        }
+        from django_extensions.management.commands.sqldiff import SQLDiff
+        with patch.object(SQLDiff, "get_field_db_type", return_value="integer"):
+            result = diff.get_field_db_type(description, field=field, table_name="tbl")
+        assert "CHECK" in result
+
+    def test_no_check_constraint_returns_db_type_unchanged(self):
+        diff = self._make_diff()
+        description = self._make_description()
+        field = MagicMock(spec=[])
+        field.primary_key = False
+        field.db_tablespace = "public"
+        field.db_column = None
+        field.attname = "col"
+        diff.check_constraints = {}
+        from django_extensions.management.commands.sqldiff import SQLDiff
+        with patch.object(SQLDiff, "get_field_db_type", return_value="integer"):
+            result = diff.get_field_db_type(description, field=field, table_name="tbl")
+        assert result == "integer"
+
+    def test_check_constraint_double_parens_cleaned(self):
+        diff = self._make_diff()
+        description = self._make_description()
+        field = MagicMock(spec=[])
+        field.primary_key = False
+        field.db_tablespace = "public"
+        field.db_column = None
+        field.attname = "val"
+        diff.check_constraints = {
+            ("public", "t", "val"): {"pg_get_constraintdef": "CHECK ((val > 0))"},
+        }
+        from django_extensions.management.commands.sqldiff import SQLDiff
+        with patch.object(SQLDiff, "get_field_db_type", return_value="integer"):
+            result = diff.get_field_db_type(description, field=field, table_name="t")
+        assert "integer" in result
+        assert "((" not in result
+        assert "))" not in result
