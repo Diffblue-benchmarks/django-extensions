@@ -3121,3 +3121,58 @@ class TestSQLDiffGetFieldDbTypeBase:
             mock_cls.return_value = MagicMock(return_value=mock_field_instance)
             result = diff.get_field_db_type(("col", 42, None, None, None, None, False), field, "my_table")
         assert result == "integer UNSIGNED"
+
+
+# ---- Tests for SQLDiff.load ----
+
+@pytest.mark.django_db
+class TestSQLDiffLoad:
+    def test_load_sets_cursor_and_tables(self):
+        # Covers lines 275, 276, 280: basic attributes populated after load()
+        opts = make_options()
+        diff = GenericSQLDiff([], opts, stdout=io.StringIO(), stderr=io.StringIO())
+        diff.load()
+        assert diff.cursor is not None
+        assert isinstance(diff.django_tables, list)
+        assert isinstance(diff.db_tables, list)
+
+    def test_load_calls_load_null_when_flag_set(self):
+        # Covers lines 285-286: load_null() called when can_detect_notnull_differ is True
+        opts = make_options()
+        diff = SqliteSQLDiff([], opts, stdout=io.StringIO(), stderr=io.StringIO())
+        assert diff.can_detect_notnull_differ is True
+        with patch.object(diff, "load_null") as mock_load_null:
+            diff.load()
+        mock_load_null.assert_called_once()
+
+    def test_load_skips_load_null_when_flag_not_set(self):
+        # Covers that load_null() is not called when can_detect_notnull_differ is False
+        opts = make_options()
+        diff = GenericSQLDiff([], opts, stdout=io.StringIO(), stderr=io.StringIO())
+        assert diff.can_detect_notnull_differ is False
+        with patch.object(diff, "load_null") as mock_load_null:
+            diff.load()
+        mock_load_null.assert_not_called()
+
+    def test_load_calls_load_unsigned_when_flag_set(self):
+        # Covers lines 288-289: load_unsigned() called when can_detect_unsigned_differ is True
+        class UnsignedDiff(SqliteSQLDiff):
+            can_detect_unsigned_differ = True
+
+            def load_unsigned(self):
+                pass
+
+        opts = make_options()
+        diff = UnsignedDiff([], opts, stdout=io.StringIO(), stderr=io.StringIO())
+        with patch.object(diff, "load_unsigned") as mock_load_unsigned:
+            diff.load()
+        mock_load_unsigned.assert_called_once()
+
+    def test_load_skips_load_unsigned_when_flag_not_set(self):
+        # Covers that load_unsigned() is not called when can_detect_unsigned_differ is False
+        opts = make_options()
+        diff = SqliteSQLDiff([], opts, stdout=io.StringIO(), stderr=io.StringIO())
+        assert diff.can_detect_unsigned_differ is False
+        with patch.object(diff, "load_unsigned") as mock_load_unsigned:
+            diff.load()
+        mock_load_unsigned.assert_not_called()
