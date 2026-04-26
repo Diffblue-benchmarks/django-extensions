@@ -490,6 +490,77 @@ def test_render_output_pygraphviz_creates_file(command):
         os.unlink(tmppath)
 
 
+def test_render_output_pygraphviz_modern_version(command):
+    mock_graph = MagicMock()
+    mock_pygraphviz = MagicMock()
+    mock_pygraphviz.__version__ = "1.9"
+    mock_pygraphviz.AGraph.return_value = mock_graph
+
+    with patch(
+        "django_extensions.management.commands.graph_app_model_dependencies.HAS_PYGRAPHVIZ",
+        True,
+    ):
+        with patch(
+            "django_extensions.management.commands.graph_app_model_dependencies.pygraphviz",
+            mock_pygraphviz,
+            create=True,
+        ):
+            command.render_output_pygraphviz("digraph {}", layout="dot", outputfile="out.png")
+
+    mock_pygraphviz.AGraph.assert_called_once_with("digraph {}")
+    mock_graph.layout.assert_called_once_with(prog="dot")
+    mock_graph.draw.assert_called_once_with("out.png")
+
+
+def test_render_output_pygraphviz_old_version_uses_tmpfile(command):
+    mock_graph = MagicMock()
+    mock_pygraphviz = MagicMock()
+    mock_pygraphviz.__version__ = "0.35"
+    mock_pygraphviz.AGraph.return_value = mock_graph
+
+    dotdata = b"digraph {}"
+
+    with patch(
+        "django_extensions.management.commands.graph_app_model_dependencies.HAS_PYGRAPHVIZ",
+        True,
+    ):
+        with patch(
+            "django_extensions.management.commands.graph_app_model_dependencies.pygraphviz",
+            mock_pygraphviz,
+            create=True,
+        ):
+            command.render_output_pygraphviz(dotdata, layout="dot", outputfile="out.png")
+
+    # AGraph should be called with a tmpfile path (string), not the original bytes
+    call_arg = mock_pygraphviz.AGraph.call_args[0][0]
+    assert isinstance(call_arg, str)
+    mock_graph.layout.assert_called_once_with(prog="dot")
+    mock_graph.draw.assert_called_once_with("out.png")
+
+
+def test_render_output_pygraphviz_invalid_version_valueerror(command):
+    mock_graph = MagicMock()
+    mock_pygraphviz = MagicMock()
+    mock_pygraphviz.__version__ = "1.invalid-svn"
+    mock_pygraphviz.AGraph.return_value = mock_graph
+
+    with patch(
+        "django_extensions.management.commands.graph_app_model_dependencies.HAS_PYGRAPHVIZ",
+        True,
+    ):
+        with patch(
+            "django_extensions.management.commands.graph_app_model_dependencies.pygraphviz",
+            mock_pygraphviz,
+            create=True,
+        ):
+            command.render_output_pygraphviz("digraph {}", layout="dot", outputfile="out.png")
+
+    # ValueError is caught; dotdata unchanged; AGraph called with original dotdata
+    mock_pygraphviz.AGraph.assert_called_once_with("digraph {}")
+    mock_graph.layout.assert_called_once_with(prog="dot")
+    mock_graph.draw.assert_called_once_with("out.png")
+
+
 # ──────────────────────────────────────────────
 # render_output_pydot
 # ──────────────────────────────────────────────
