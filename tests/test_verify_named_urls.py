@@ -354,3 +354,82 @@ def test_handle_prints_unknown_view(command, capsys):
 
     captured = capsys.readouterr()
     assert "missing-view" in captured.out or "UNKNOWN" in captured.out
+
+
+def test_collect_views_partial_func(command):
+    command.views = {}
+
+    def base_view(request):
+        pass
+
+    partial_func = functools.partial(base_view, extra="value")
+
+    view_functions = [(partial_func, "^home/$", "home")]
+    options = {"urlconf": "ROOT_URLCONF"}
+    mock_urlconf = MagicMock()
+
+    with patch(
+        "django_extensions.management.commands.verify_named_urls.settings"
+    ) as mock_settings, \
+         patch(
+             "django_extensions.management.commands.verify_named_urls.extract_views_from_urlpatterns",
+             return_value=view_functions,
+         ), \
+         patch("builtins.__import__", return_value=mock_urlconf):
+        mock_settings.ROOT_URLCONF = "myapp.urls"
+        command.collect_views(options)
+
+    assert "home" in command.views
+    assert command.views["home"][0] == "base_view"
+
+
+class _CallableInstance:
+    def __call__(self, request):
+        pass
+
+
+def test_collect_views_callable_instance_without_name(command):
+    command.views = {}
+
+    callable_instance = _CallableInstance()
+
+    view_functions = [(callable_instance, "^path/$", "view_name")]
+    options = {"urlconf": "ROOT_URLCONF"}
+    mock_urlconf = MagicMock()
+
+    with patch(
+        "django_extensions.management.commands.verify_named_urls.settings"
+    ) as mock_settings, \
+         patch(
+             "django_extensions.management.commands.verify_named_urls.extract_views_from_urlpatterns",
+             return_value=view_functions,
+         ), \
+         patch("builtins.__import__", return_value=mock_urlconf):
+        mock_settings.ROOT_URLCONF = "myapp.urls"
+        command.collect_views(options)
+
+    assert "view_name" in command.views
+    assert command.views["view_name"][0] == "_CallableInstance()"
+
+
+def test_collect_views_func_without_name_or_class(command):
+    command.views = {}
+
+    mock_func = MagicMock(spec=["__call__"])
+
+    view_functions = [(mock_func, "^other/$", "other_view")]
+    options = {"urlconf": "ROOT_URLCONF"}
+    mock_urlconf = MagicMock()
+
+    with patch(
+        "django_extensions.management.commands.verify_named_urls.settings"
+    ) as mock_settings, \
+         patch(
+             "django_extensions.management.commands.verify_named_urls.extract_views_from_urlpatterns",
+             return_value=view_functions,
+         ), \
+         patch("builtins.__import__", return_value=mock_urlconf):
+        mock_settings.ROOT_URLCONF = "myapp.urls"
+        command.collect_views(options)
+
+    assert "other_view" in command.views
