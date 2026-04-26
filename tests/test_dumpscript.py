@@ -903,6 +903,140 @@ def test_instance_code_m2m_lines_empty(db):
     assert lines == []
 
 
+def _make_m2m_instance_code(username="m2m_user", user_id=1):
+    """Helper: create an InstanceCode for a User with a mocked many_to_many_waiting_list."""
+    user = MagicMock()
+    user._meta.db_table = "auth_user"
+    user._meta.pk.name = "id"
+    user._meta.many_to_many = []
+    user.__class__.__name__ = "User"
+    user.id = user_id
+
+    ic = InstanceCode.__new__(InstanceCode)
+    ic.instance = user
+    ic.model = MagicMock()
+    ic.context = {"__available_models": set(), "__extra_imports": {}}
+    ic.variable_name = "auth_user_1"
+    ic.skip_me = None
+    ic.instantiated = False
+    ic.waiting_list = []
+    ic.many_to_many_waiting_list = {}
+    ic.imports = {}
+    ic.options = {"skip_autofield": True}
+    import sys
+    ic.stdout = sys.stdout
+    ic.stderr = sys.stderr
+    ic.indent = 0
+    return ic
+
+
+def _make_field_mock(field_name="groups"):
+    field = MagicMock()
+    field.name = field_name
+    return field
+
+
+def _make_rel_item_mock(class_name="Group", pk_name="id", pk_value=5):
+    rel_item = MagicMock()
+    rel_item.__class__.__name__ = class_name
+    rel_item._meta.pk.name = pk_name
+    rel_item._meta.object_name = class_name
+    rel_item.__module__ = "django.contrib.auth.models"
+    setattr(rel_item, pk_name, pk_value)
+    return rel_item
+
+
+def test_instance_code_m2m_lines_key_in_context():
+    """Lines 434-443: rel_item key IS in context → add line generated."""
+    ic = _make_m2m_instance_code()
+    field = _make_field_mock("groups")
+    rel_item = _make_rel_item_mock("Group", "id", 5)
+
+    ic.context["Group_5"] = "group_var_5"
+    ic.many_to_many_waiting_list = {field: [rel_item]}
+
+    lines = ic.get_many_to_many_lines()
+
+    assert any("auth_user_1.groups.add(group_var_5)" in line for line in lines)
+    # trailing empty string appended when lines is non-empty (line 458)
+    assert lines[-1] == ""
+    # rel_item removed from waiting list (line 444)
+    assert rel_item not in ic.many_to_many_waiting_list[field]
+
+
+def test_instance_code_m2m_lines_key_in_context_appends_empty_string():
+    """Line 457-458: when lines is non-empty, an empty string is appended."""
+    ic = _make_m2m_instance_code()
+    field = _make_field_mock("groups")
+    rel_item = _make_rel_item_mock("Group", "id", 7)
+
+    ic.context["Group_7"] = "group_var_7"
+    ic.many_to_many_waiting_list = {field: [rel_item]}
+
+    lines = ic.get_many_to_many_lines()
+
+    assert len(lines) == 2
+    assert lines[1] == ""
+
+
+def test_instance_code_m2m_lines_keyerror_force_false():
+    """Lines 445-446: KeyError raised and force=False → item kept, no line added."""
+    ic = _make_m2m_instance_code()
+    field = _make_field_mock("groups")
+    rel_item = _make_rel_item_mock("Group", "id", 99)
+    # Key NOT in context → KeyError
+    ic.many_to_many_waiting_list = {field: [rel_item]}
+
+    lines = ic.get_many_to_many_lines(force=False)
+
+    assert lines == []
+    # Item NOT removed from waiting list
+    assert rel_item in ic.many_to_many_waiting_list[field]
+
+
+def test_instance_code_m2m_lines_keyerror_force_true():
+    """Lines 446-455: KeyError + force=True → orm_item_locator used, line added, item removed."""
+    ic = _make_m2m_instance_code()
+    field = _make_field_mock("groups")
+    rel_item = _make_rel_item_mock("Group", "id", 10)
+    rel_item.__module__ = "django.contrib.auth.models"
+    # Key NOT in context
+    ic.many_to_many_waiting_list = {field: [rel_item]}
+
+    with patch(
+        "django_extensions.management.commands.dumpscript.orm_item_locator",
+        return_value="mocked_locator()",
+    ):
+        lines = ic.get_many_to_many_lines(force=True)
+
+    assert any("auth_user_1.groups.add( mocked_locator() )" in line for line in lines)
+    # trailing empty string (line 458)
+    assert lines[-1] == ""
+    # rel_item removed from waiting list (line 455)
+    assert rel_item not in ic.many_to_many_waiting_list[field]
+    # extra import recorded (lines 448-450)
+    assert ic.context["__extra_imports"].get("Group") == "django.contrib.auth.models"
+
+
+def test_instance_code_m2m_lines_multiple_fields():
+    """Multiple fields with mixed context hits."""
+    ic = _make_m2m_instance_code()
+    field1 = _make_field_mock("groups")
+    field2 = _make_field_mock("permissions")
+    rel1 = _make_rel_item_mock("Group", "id", 1)
+    rel2 = _make_rel_item_mock("Permission", "id", 2)
+
+    ic.context["Group_1"] = "grp_1"
+    # Permission_2 NOT in context → KeyError when force=False
+
+    ic.many_to_many_waiting_list = {field1: [rel1], field2: [rel2]}
+
+    lines = ic.get_many_to_many_lines(force=False)
+
+    assert any("auth_user_1.groups.add(grp_1)" in line for line in lines)
+    assert not any("permissions" in line for line in lines)
+
+
 # ---------------------------------------------------------------------------
 # ModelCode.get_lines with saved instances
 # ---------------------------------------------------------------------------
