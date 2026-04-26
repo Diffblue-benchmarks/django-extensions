@@ -1178,6 +1178,158 @@ class TestCommandGetNotebook:
             result = cmd.get_notebook({})
         assert callable(result) or isinstance(result, str)
 
+    def test_get_notebook_notebookapp_import_fails_version_ge_7_returns_traceback(self):
+        # Lines 341-343: notebook.notebookapp ImportError, version >= 7 → return traceback
+        cmd = Command()
+        mock_release = MagicMock()
+        mock_release.version_info = [7]
+        mock_ipython = MagicMock()
+        mock_ipython.release = mock_release
+
+        with patch.dict("sys.modules", {
+            "IPython": mock_ipython,
+            "IPython.release": mock_release,
+            "notebook": MagicMock(),
+            "notebook.notebookapp": None,
+        }):
+            result = cmd.get_notebook({})
+        assert isinstance(result, str)
+
+    def test_get_notebook_notebookapp_fails_html_fails_version_ge_3_returns_traceback(self):
+        # Lines 344-348: notebook.notebookapp fails, IPython.html.notebookapp fails, version >= 3 → traceback
+        cmd = Command()
+        mock_release = MagicMock()
+        mock_release.version_info = [3]
+        mock_ipython = MagicMock()
+        mock_ipython.release = mock_release
+
+        with patch.dict("sys.modules", {
+            "IPython": mock_ipython,
+            "IPython.release": mock_release,
+            "IPython.html": None,
+            "IPython.html.notebookapp": None,
+            "notebook": MagicMock(),
+            "notebook.notebookapp": None,
+        }):
+            result = cmd.get_notebook({})
+        assert isinstance(result, str)
+
+    def test_get_notebook_notebookapp_fails_html_fails_frontend_fails_returns_traceback(self):
+        # Lines 349-354: notebook.notebookapp fails, html fails, frontend fails, version < 3 → traceback
+        cmd = Command()
+        mock_release = MagicMock()
+        mock_release.version_info = [2]
+        mock_ipython = MagicMock()
+        mock_ipython.release = mock_release
+
+        with patch.dict("sys.modules", {
+            "IPython": mock_ipython,
+            "IPython.release": mock_release,
+            "IPython.html": None,
+            "IPython.html.notebookapp": None,
+            "IPython.frontend": None,
+            "IPython.frontend.html": None,
+            "IPython.frontend.html.notebook": None,
+            "notebook": MagicMock(),
+            "notebook.notebookapp": None,
+        }):
+            result = cmd.get_notebook({})
+        assert isinstance(result, str)
+
+    def test_get_notebook_notebookapp_fails_frontend_succeeds_returns_callable(self):
+        # Lines 349-352: notebook.notebookapp fails, html fails, frontend succeeds, version < 3 → callable
+        cmd = Command()
+        mock_release = MagicMock()
+        mock_release.version_info = [2]
+        mock_ipython = MagicMock()
+        mock_ipython.release = mock_release
+
+        class FakeNotebookApp:
+            @classmethod
+            def instance(cls):
+                return MagicMock()
+
+        mock_notebookapp_mod = MagicMock()
+        mock_notebookapp_mod.NotebookApp = FakeNotebookApp
+
+        mock_frontend_notebook = MagicMock()
+        mock_frontend_notebook.notebookapp = mock_notebookapp_mod
+
+        with patch.dict("sys.modules", {
+            "IPython": mock_ipython,
+            "IPython.release": mock_release,
+            "IPython.html": None,
+            "IPython.html.notebookapp": None,
+            "IPython.frontend": MagicMock(),
+            "IPython.frontend.html": MagicMock(),
+            "IPython.frontend.html.notebook": mock_frontend_notebook,
+            "notebook": MagicMock(),
+            "notebook.notebookapp": None,
+        }):
+            result = cmd.get_notebook({})
+        assert callable(result)
+
+    def test_get_notebook_run_notebook_calls_run_notebookapp(self):
+        # Line 364: calling run_notebook() invokes self.run_notebookapp
+        cmd = Command()
+        mock_release = MagicMock()
+        mock_release.version_info = [7]
+        mock_ipython = MagicMock()
+        mock_ipython.release = mock_release
+
+        mock_notebookapp = MagicMock()
+        mock_notebookapp.NotebookApp = MagicMock()
+
+        with patch.dict("sys.modules", {
+            "IPython": mock_ipython,
+            "IPython.release": mock_release,
+            "notebook": MagicMock(),
+            "notebook.notebookapp": mock_notebookapp,
+        }):
+            run_notebook = cmd.get_notebook({"some": "option"})
+
+        assert callable(run_notebook)
+        with patch.object(cmd, "run_notebookapp") as mock_run:
+            run_notebook()
+            mock_run.assert_called_once()
+
+    def test_get_notebook_app_init_calls_instance_and_initialize(self):
+        # Lines 359-361: app_init creates app via NotebookApp.instance() and calls initialize
+        cmd = Command()
+        mock_release = MagicMock()
+        mock_release.version_info = [7]
+        mock_ipython = MagicMock()
+        mock_ipython.release = mock_release
+
+        mock_instance = MagicMock()
+        mock_NotebookApp = MagicMock()
+        mock_NotebookApp.instance.return_value = mock_instance
+
+        mock_notebookapp_mod = MagicMock()
+        mock_notebookapp_mod.NotebookApp = mock_NotebookApp
+
+        captured = {}
+
+        def fake_run_notebookapp(app_init, options, use_kernel_specs):
+            captured["app_init"] = app_init
+
+        with patch.dict("sys.modules", {
+            "IPython": mock_ipython,
+            "IPython.release": mock_release,
+            "notebook": MagicMock(),
+            "notebook.notebookapp": mock_notebookapp_mod,
+        }):
+            run_notebook = cmd.get_notebook({})
+
+        with patch.object(cmd, "run_notebookapp", fake_run_notebookapp):
+            run_notebook()
+
+        assert "app_init" in captured
+        result = captured["app_init"]("--some-arg")
+        mock_NotebookApp.instance.assert_called_once()
+        mock_instance.initialize.assert_called_once_with("--some-arg")
+        assert result is mock_instance
+
 
 # ---------------------------------------------------------------------------
 # Command.get_jupyterlab (ImportError path)
