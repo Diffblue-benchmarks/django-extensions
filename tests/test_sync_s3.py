@@ -741,9 +741,12 @@ class TestCommandUploadS3:
 
 
 class TestCommandCompressString:
-    @pytest.mark.skip(reason="compress_string uses io.StringIO which is incompatible with gzip binary writes in Python 3")
     def test_compress_string_returns_compressed_data(self):
+        import gzip as gz
+        from io import BytesIO
         command = Command()
         data = b"hello world" * 100
-        result = command.compress_string(data)
+        with patch('django_extensions.management.commands.sync_s3.StringIO', BytesIO):
+            result = command.compress_string(data)
         assert len(result) < len(data)
+        assert gz.decompress(result) == data
