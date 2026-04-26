@@ -412,3 +412,71 @@ def test_import_objects_mongoengine_dont_load_skips(settings):
         options = {"quiet_load": True, "dont_load": ["myapp"]}
         result = import_objects(options, STYLE)
     assert isinstance(result, dict)
+
+
+# ---- import_items: uncovered lines 88-91, 95-96, 101, 159, 213, 223, 239 ----
+
+def test_import_items_parse_error_not_quiet(capsys):
+    """Lines 88-91: ast.parse raises Exception, quiet_load=False prints error."""
+    directives = ["import @invalid"]
+    result = import_items(directives, STYLE, quiet_load=False)
+    assert result == {}
+    captured = capsys.readouterr()
+    assert "Error parsing" in captured.out
+
+
+def test_import_items_non_import_statement_not_quiet(capsys):
+    """Lines 95-96, 101: directive with non-import body, quiet_load=False prints error."""
+    directives = ["import os\nx = 1"]
+    result = import_items(directives, STYLE, quiet_load=False)
+    captured = capsys.readouterr()
+    assert "Only specify import statements" in captured.out
+
+
+def test_import_items_non_import_statement_quiet():
+    """Line 101: directive with non-import body, quiet_load=True still continues."""
+    directives = ["import os\nx = 1"]
+    result = import_items(directives, STYLE, quiet_load=True)
+    assert result == {}
+
+
+def test_import_items_old_style_string_not_quiet(capsys):
+    """Line 159: old-style string directive with quiet_load=False prints import line."""
+    with warnings.catch_warnings(record=True):
+        warnings.simplefilter("always")
+        result = import_items(["os"], STYLE, quiet_load=False)
+    import os
+    assert result.get("os") is os
+    captured = capsys.readouterr()
+    assert "import os" in captured.out
+
+
+def test_import_items_old_style_tuple_star_not_quiet(capsys):
+    """Line 213: old-style tuple star import with quiet_load=False prints output."""
+    with warnings.catch_warnings(record=True):
+        warnings.simplefilter("always")
+        result = import_items([("django.db.models", "*")], STYLE, quiet_load=False)
+    assert "Model" in result
+    captured = capsys.readouterr()
+    assert "import *" in captured.out
+
+
+def test_import_items_old_style_tuple_classname_not_quiet(capsys):
+    """Line 223: old-style tuple single name import with quiet_load=False prints output."""
+    with warnings.catch_warnings(record=True):
+        warnings.simplefilter("always")
+        result = import_items([("django.conf", "settings")], STYLE, quiet_load=False)
+    from django.conf import settings as django_settings
+    assert result.get("settings") is django_settings
+    captured = capsys.readouterr()
+    assert "import settings" in captured.out
+
+
+def test_import_items_old_style_invalid_directive_not_quiet(capsys):
+    """Line 239: old-style invalid directive with quiet_load=False prints error."""
+    with warnings.catch_warnings(record=True):
+        warnings.simplefilter("always")
+        result = import_items([42], STYLE, quiet_load=False)
+    assert result == {}
+    captured = capsys.readouterr()
+    assert "Unable to import" in captured.out
