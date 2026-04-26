@@ -516,6 +516,52 @@ class TestCommandGetKernel:
         # Returns a callable (run_kernel) or string traceback
         assert callable(result) or isinstance(result, str)
 
+    def test_run_kernel_calls_start_kernel_without_connection_file(self):
+        """Lines 199-204, 207: run_kernel body called without a connection_file."""
+        cmd = Command()
+        mock_release = MagicMock()
+        mock_release.version_info = [3]
+        mock_start_kernel = MagicMock()
+        mock_ipython = MagicMock()
+        mock_ipython.release = mock_release
+        mock_ipython.start_kernel = mock_start_kernel
+
+        imported = {"MyModel": object()}
+        options = {"connection_file": None}
+
+        with patch.dict("sys.modules", {"IPython": mock_ipython, "IPython.release": mock_release}):
+            with patch.object(cmd, "get_imported_objects", return_value=imported):
+                with patch("IPython.start_kernel", mock_start_kernel, create=True):
+                    run_kernel = cmd.get_kernel(options)
+                    assert callable(run_kernel)
+                    run_kernel()
+
+        mock_start_kernel.assert_called_once_with(argv=[], user_ns=imported)
+
+    def test_run_kernel_calls_start_kernel_with_connection_file(self):
+        """Lines 205-206: run_kernel adds connection_file to kwargs when provided."""
+        cmd = Command()
+        mock_release = MagicMock()
+        mock_release.version_info = [3]
+        mock_start_kernel = MagicMock()
+        mock_ipython = MagicMock()
+        mock_ipython.release = mock_release
+        mock_ipython.start_kernel = mock_start_kernel
+
+        imported = {}
+        options = {"connection_file": "/tmp/kernel-1234.json"}
+
+        with patch.dict("sys.modules", {"IPython": mock_ipython, "IPython.release": mock_release}):
+            with patch.object(cmd, "get_imported_objects", return_value=imported):
+                with patch("IPython.start_kernel", mock_start_kernel, create=True):
+                    run_kernel = cmd.get_kernel(options)
+                    assert callable(run_kernel)
+                    run_kernel()
+
+        mock_start_kernel.assert_called_once_with(
+            argv=[], user_ns=imported, connection_file="/tmp/kernel-1234.json"
+        )
+
 
 # ---------------------------------------------------------------------------
 # Command.get_bpython (ImportError path)
