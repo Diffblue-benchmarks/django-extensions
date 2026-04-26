@@ -374,6 +374,21 @@ class TestAdminModelProcess:
         m._process()
         assert isinstance(m.prepopulated_fields, dict)
 
+    @pytest.mark.django_db
+    def test_process_prepopulated_fields_set_when_both_key_and_value_in_fields(self):
+        # username and email are both fields on User; should populate prepopulated_fields
+        m = AdminModel(User, prepopulated_field_names=("username=email",))
+        m._process()
+        assert "username" in m.prepopulated_fields
+        assert m.prepopulated_fields["username"] == ["email"]
+
+    @pytest.mark.django_db
+    def test_process_prepopulated_fields_incomplete_when_value_not_in_fields(self):
+        # username is a User field but nonexistent_field is not; should not set prepopulated_fields
+        m = AdminModel(User, prepopulated_field_names=("username=nonexistent_field",))
+        m._process()
+        assert "username" not in m.prepopulated_fields
+
 
 # ---------------------------------------------------------------------------
 # AdminApp.__init__
