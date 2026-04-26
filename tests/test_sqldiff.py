@@ -1,0 +1,993 @@
+import io
+import pytest
+from argparse import ArgumentParser
+from unittest.mock import MagicMock, patch
+
+from django.db import connection, models
+from django.core.management.color import no_style
+
+from django_extensions.management.commands.sqldiff import (
+    flatten,
+    all_local_fields,
+    SQLDiff,
+    GenericSQLDiff,
+    SqliteSQLDiff,
+    MySQLDiff,
+    PostgresqlSQLDiff,
+    Command,
+    DATABASE_SQLDIFF_CLASSES,
+)
+
+
+# ---- Helpers ----
+
+def make_options(**overrides):
+    defaults = {
+        "dense_output": False,
+        "only_existing": True,
+        "all_applications": False,
+        "include_proxy_models": False,
+        "include_defaults": False,
+        "sql": False,
+        "migrate_for_tests": False,
+    }
+    defaults.update(overrides)
+    return defaults
+
+
+def make_sqldiff(app_models=None, **option_overrides):
+    if app_models is None:
+        app_models = []
+    opts = make_options(**option_overrides)
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    diff = SqliteSQLDiff(app_models, opts, stdout=stdout, stderr=stderr)
+    return diff
+
+
+# ---- Tests for flatten() ----
+
+class TestFlatten:
+    def test_flat_list_unchanged(self):
+        assert flatten([1, 2, 3]) == [1, 2, 3]
+
+    def test_nested_list_flattened(self):
+        assert flatten([1, [2, 3], 4]) == [1, 2, 3, 4]
+
+    def test_deeply_nested(self):
+        assert flatten([1, [2, [3, 4]], 5]) == [1, 2, 3, 4, 5]
+
+    def test_empty_inner_list_removed(self):
+        result = flatten([1, [], 2])
+        assert result == [1, 2]
+
+    def test_returns_list_type(self):
+        result = flatten([1, [2]])
+        assert isinstance(result, list)
+
+    def test_returns_tuple_type(self):
+        result = flatten((1, (2, 3)))
+        assert isinstance(result, tuple)
+
+    def test_empty_list(self):
+        assert flatten([]) == []
+
+    def test_tuple_input_unchanged(self):
+        result = flatten((1, 2, 3))
+        assert result == (1, 2, 3)
+
+    def test_nested_empty_tuple(self):
+        result = flatten([1, (), 2])
+        assert result == [1, 2]
+
+    def test_mixed_types(self):
+        result = flatten([1, [2, (3, 4)], 5])
+        assert result == [1, 2, 3, 4, 5]
+
+
+# ---- Tests for all_local_fields() ----
+
+@pytest.mark.django_db
+class TestAllLocalFields:
+    def test_regular_model_returns_fields(self):
+        from django.contrib.auth.models import User
+        fields = all_local_fields(User._meta)
+        assert len(fields) > 0
+        for f in fields:
+            assert f.db_type(connection=connection) is not None
+
+    def test_proxy_model_collects_parent_fields(self):
+        from django.contrib.contenttypes.models import ContentType
+        fields = all_local_fields(ContentType._meta)
+        assert len(fields) > 0
+
+    def test_skips_fields_with_none_col_type(self):
+        # AutoField on User has a valid col_type, so all fields returned
+        from django.contrib.auth.models import User
+        fields = all_local_fields(User._meta)
+        for f in fields:
+            assert f.db_type(connection=connection) is not None
+
+
+# ---- Tests for SQLDiff.__init__ ----
+
+class TestSQLDiffInit:
+    def test_init_dense_option(self):
+        opts = make_options(dense_output=True)
+        diff = SqliteSQLDiff([], opts, stdout=io.StringIO(), stderr=io.StringIO())
+        assert diff.dense is True
+
+    def test_init_defaults(self):
+        diff = make_sqldiff()
+        assert diff.dense is False
+        assert diff.differences == []
+        assert diff.unknown_db_fields == {}
+        assert diff.new_db_fields == set()
+        assert diff.null == {}
+        assert diff.unsigned == set()
+        assert diff.has_differences is None
+
+    def test_init_diff_sql_contains_all_types(self):
+        diff = make_sqldiff()
+        for diff_type in SQLDiff.DIFF_TYPES:
+            assert diff_type in diff.DIFF_SQL
+
+    def test_init_sets_app_models(self):
+        from django.contrib.auth.models import User
+        diff = make_sqldiff(app_models=[User])
+        assert diff.app_models == [User]
+
+
+# ---- Tests for add_app_model_marker ----
+
+class TestAddAppModelMarker:
+    def test_marker_added_to_differences(self):
+        diff = make_sqldiff()
+        diff.add_app_model_marker("myapp", "MyModel")
+        assert len(diff.differences) == 1
+        assert diff.differences[0][0] == "myapp"
+        assert diff.differences[0][1] == "MyModel"
+        assert diff.differences[0][2] == []
+
+    def test_multiple_markers(self):
+        diff = make_sqldiff()
+        diff.add_app_model_marker("app1", "Model1")
+        diff.add_app_model_marker("app2", "Model2")
+        assert len(diff.differences) == 2
+        assert diff.differences[1][0] == "app2"
+
+
+# ---- Tests for add_difference ----
+
+class TestAddDifference:
+    def test_add_valid_difference(self):
+        diff = make_sqldiff()
+        diff.add_app_model_marker("myapp", "MyModel")
+        diff.add_difference("error", "something went wrong")
+        assert diff.differences[0][2] == [("error", ("something went wrong",))]
+
+    def test_add_difference_with_multiple_args(self):
+        diff = make_sqldiff()
+        diff.add_app_model_marker("myapp", "MyModel")
+        diff.add_difference("field-missing-in-db", "table_name", "field_name")
+        assert diff.differences[0][2][0] == ("field-missing-in-db", ("table_name", "field_name"))
+
+    def test_add_unknown_difference_raises(self):
+        diff = make_sqldiff()
+        diff.add_app_model_marker("myapp", "MyModel")
+        with pytest.raises(AssertionError):
+            diff.add_difference("unknown-type", "arg")
+
+
+# ---- Tests for get_data_types_reverse_override ----
+
+class TestGetDataTypesReverseOverride:
+    def test_base_class_returns_empty_dict(self):
+        diff = make_sqldiff()
+        result = diff.get_data_types_reverse_override()
+        assert result == {}
+
+
+# ---- Tests for format_field_names ----
+
+class TestFormatFieldNames:
+    def test_base_returns_unchanged(self):
+        diff = make_sqldiff()
+        names = ["Field1", "FIELD2", "field3"]
+        assert diff.format_field_names(names) == names
+
+    def test_mysql_lowercases(self):
+        opts = make_options()
+        diff = MySQLDiff([], opts, stdout=io.StringIO(), stderr=io.StringIO())
+        names = ["Field1", "FIELD2"]
+        result = diff.format_field_names(names)
+        assert result == ["field1", "field2"]
+
+
+# ---- Tests for strip_parameters ----
+
+class TestStripParameters:
+    def test_strips_length(self):
+        diff = make_sqldiff()
+        assert diff.strip_parameters("varchar(255)") == "varchar"
+
+    def test_strips_whitespace_suffix(self):
+        diff = make_sqldiff()
+        assert diff.strip_parameters("integer NOT NULL") == "integer"
+
+    def test_double_precision_unchanged(self):
+        diff = make_sqldiff()
+        assert diff.strip_parameters("double precision") == "double precision"
+
+    def test_none_returns_none(self):
+        diff = make_sqldiff()
+        assert diff.strip_parameters(None) is None
+
+    def test_lowercase_conversion(self):
+        diff = make_sqldiff()
+        assert diff.strip_parameters("INTEGER") == "integer"
+
+    def test_combined_parens_and_spaces(self):
+        diff = make_sqldiff()
+        assert diff.strip_parameters("numeric(10,2) UNSIGNED") == "numeric"
+
+
+# ---- Tests for get_field_class ----
+
+class TestGetFieldClass:
+    def test_returns_model_field_by_name(self):
+        diff = make_sqldiff()
+        result = diff.get_field_class("CharField")
+        assert result is models.CharField
+
+    def test_returns_integer_field(self):
+        diff = make_sqldiff()
+        result = diff.get_field_class("IntegerField")
+        assert result is models.IntegerField
+
+    def test_returns_dotted_path_class(self):
+        diff = make_sqldiff()
+        result = diff.get_field_class("django.db.models.IntegerField")
+        assert result is models.IntegerField
+
+
+# ---- Tests for get_field_db_nullable ----
+
+class TestGetFieldDbNullable:
+    def test_returns_fixme_when_not_in_null(self):
+        diff = make_sqldiff()
+        from django.contrib.auth.models import User
+        field = User._meta.get_field("username")
+        result = diff.get_field_db_nullable(field, "auth_user")
+        assert result == "fixme"
+
+    def test_returns_true_from_null_dict(self):
+        diff = make_sqldiff()
+        from django.contrib.auth.models import User
+        field = User._meta.get_field("username")
+        tablespace = field.db_tablespace or "public"
+        attname = field.db_column or field.attname
+        diff.null[(tablespace, "auth_user", attname)] = True
+        result = diff.get_field_db_nullable(field, "auth_user")
+        assert result is True
+
+    def test_returns_false_from_null_dict(self):
+        diff = make_sqldiff()
+        from django.contrib.auth.models import User
+        field = User._meta.get_field("username")
+        tablespace = field.db_tablespace or "public"
+        attname = field.db_column or field.attname
+        diff.null[(tablespace, "auth_user", attname)] = False
+        result = diff.get_field_db_nullable(field, "auth_user")
+        assert result is False
+
+    def test_empty_tablespace_becomes_public(self):
+        diff = make_sqldiff()
+        # Use a mock field with empty db_tablespace
+        field = MagicMock()
+        field.db_tablespace = ""
+        field.db_column = None
+        field.attname = "some_field"
+        diff.null[("public", "auth_user", "some_field")] = True
+        result = diff.get_field_db_nullable(field, "auth_user")
+        assert result is True
+
+
+# ---- Tests for get_field_db_type_lookup ----
+
+class TestGetFieldDbTypeLookup:
+    def test_base_returns_none(self):
+        diff = make_sqldiff()
+        assert diff.get_field_db_type_lookup(12345) is None
+
+
+# ---- Tests for expand_together ----
+
+@pytest.mark.django_db
+class TestExpandTogether:
+    def test_expand_simple(self):
+        from django.contrib.auth.models import User
+        diff = make_sqldiff()
+        meta = User._meta
+        together = [("username",)]
+        result = diff.expand_together(together, meta)
+        assert len(result) == 1
+        assert "username" in result[0]
+
+    def test_expand_empty(self):
+        from django.contrib.auth.models import User
+        diff = make_sqldiff()
+        meta = User._meta
+        result = diff.expand_together([], meta)
+        assert result == []
+
+
+# ---- Tests for get_unique_together / get_index_together ----
+
+@pytest.mark.django_db
+class TestGetTogether:
+    def test_get_unique_together_returns_list(self):
+        from django.contrib.auth.models import User
+        diff = make_sqldiff()
+        result = diff.get_unique_together(User._meta)
+        assert isinstance(result, list)
+
+    def test_get_index_together_returns_list(self):
+        from django.contrib.auth.models import User
+        diff = make_sqldiff()
+        result = diff.get_index_together(User._meta)
+        assert isinstance(result, list)
+
+
+# ---- Tests for find_field_missing_in_model ----
+
+class TestFindFieldMissingInModel:
+    def test_missing_field_detected(self):
+        diff = make_sqldiff()
+        diff.add_app_model_marker("myapp", "MyModel")
+        fieldmap = {"existing_field": None}
+        table_description = [("existing_field",), ("extra_field",)]
+        diff.find_field_missing_in_model(fieldmap, table_description, "my_table")
+        diffs = diff.differences[0][2]
+        assert len(diffs) == 1
+        assert diffs[0][0] == "field-missing-in-model"
+        assert diffs[0][1][1] == "extra_field"
+
+    def test_no_missing_fields(self):
+        diff = make_sqldiff()
+        diff.add_app_model_marker("myapp", "MyModel")
+        fieldmap = {"field1": None, "field2": None}
+        table_description = [("field1",), ("field2",)]
+        diff.find_field_missing_in_model(fieldmap, table_description, "my_table")
+        assert diff.differences[0][2] == []
+
+    def test_all_fields_missing(self):
+        diff = make_sqldiff()
+        diff.add_app_model_marker("myapp", "MyModel")
+        fieldmap = {}
+        table_description = [("col1",), ("col2",)]
+        diff.find_field_missing_in_model(fieldmap, table_description, "my_table")
+        assert len(diff.differences[0][2]) == 2
+
+
+# ---- Tests for find_field_notnull_differ ----
+
+@pytest.mark.django_db
+class TestFindFieldNotnullDiffer:
+    def test_no_op_when_cannot_detect(self):
+        opts = make_options()
+        diff = GenericSQLDiff([], opts, stdout=io.StringIO(), stderr=io.StringIO())
+        diff.add_app_model_marker("myapp", "MyModel")
+        from django.contrib.auth.models import User
+        diff.find_field_notnull_differ(User._meta, [], "auth_user")
+        assert diff.differences[0][2] == []
+
+    def test_detects_notnull_differ(self):
+        diff = make_sqldiff()
+        diff.add_app_model_marker("myapp", "MyModel")
+        from django.contrib.auth.models import User
+        field = User._meta.get_field("username")
+        tablespace = "public"
+        attname = field.db_column or field.attname
+        # username is NOT NULL in model (null=False), set DB to null=True to force differ
+        diff.null[(tablespace, "auth_user", attname)] = True
+        diff.find_field_notnull_differ(User._meta, [], "auth_user")
+        diffs = diff.differences[0][2]
+        # Should have found a notnull-differ for username
+        assert any(d[0] == "notnull-differ" for d in diffs)
+
+    def test_skips_new_db_fields(self):
+        diff = make_sqldiff()
+        diff.add_app_model_marker("myapp", "MyModel")
+        from django.contrib.auth.models import User
+        field = User._meta.get_field("username")
+        attname = field.db_column or field.attname
+        # Mark this field as new (recently added to DB)
+        diff.new_db_fields.add(("auth_user", attname))
+        diff.null[("public", "auth_user", attname)] = True
+        diff.find_field_notnull_differ(User._meta, [], "auth_user")
+        diffs = diff.differences[0][2]
+        # Should not have a notnull-differ for username since it's in new_db_fields
+        notnull_for_username = [
+            d for d in diffs if d[0] == "notnull-differ" and d[1][1] == attname
+        ]
+        assert len(notnull_for_username) == 0
+
+
+# ---- Tests for get_constraints ----
+
+class TestGetConstraints:
+    def test_base_returns_empty_dict(self):
+        diff = make_sqldiff()
+        result = diff.get_constraints(None, "some_table", None)
+        assert result == {}
+
+
+# ---- Tests for GenericSQLDiff ----
+
+class TestGenericSQLDiff:
+    def test_load_null_noop(self):
+        opts = make_options()
+        diff = GenericSQLDiff([], opts, stdout=io.StringIO(), stderr=io.StringIO())
+        diff.load_null()  # should not raise
+
+    def test_load_unsigned_noop(self):
+        opts = make_options()
+        diff = GenericSQLDiff([], opts, stdout=io.StringIO(), stderr=io.StringIO())
+        diff.load_unsigned()  # should not raise
+
+    def test_can_detect_notnull_differ_false(self):
+        opts = make_options()
+        diff = GenericSQLDiff([], opts, stdout=io.StringIO(), stderr=io.StringIO())
+        assert diff.can_detect_notnull_differ is False
+
+    def test_can_detect_unsigned_differ_false(self):
+        opts = make_options()
+        diff = GenericSQLDiff([], opts, stdout=io.StringIO(), stderr=io.StringIO())
+        assert diff.can_detect_unsigned_differ is False
+
+
+# ---- Tests for SQLDiff load_null / load_unsigned raise NotImplementedError ----
+
+class TestSQLDiffLoadNotImplemented:
+    def test_load_null_raises_not_implemented(self):
+        opts = make_options()
+
+        class AlwaysNullDiff(SQLDiff):
+            can_detect_notnull_differ = True
+            can_detect_unsigned_differ = False
+
+        diff = AlwaysNullDiff([], opts, stdout=io.StringIO(), stderr=io.StringIO())
+        with pytest.raises(NotImplementedError):
+            diff.load_null()
+
+    def test_load_unsigned_raises_not_implemented(self):
+        opts = make_options()
+
+        class AlwaysUnsignedDiff(SQLDiff):
+            can_detect_notnull_differ = False
+            can_detect_unsigned_differ = True
+
+        diff = AlwaysUnsignedDiff([], opts, stdout=io.StringIO(), stderr=io.StringIO())
+        with pytest.raises(NotImplementedError):
+            diff.load_unsigned()
+
+
+# ---- Tests for SqliteSQLDiff ----
+
+class TestSqliteSQLDiff:
+    def test_load_unsigned_noop(self):
+        diff = make_sqldiff()
+        diff.load_unsigned()  # should not raise
+
+    def test_find_index_missing_in_db_noop(self):
+        diff = make_sqldiff()
+        diff.add_app_model_marker("myapp", "MyModel")
+        diff.find_index_missing_in_db(None, {}, {}, "table")
+        assert diff.differences[0][2] == []
+
+    def test_find_index_missing_in_model_noop(self):
+        diff = make_sqldiff()
+        diff.add_app_model_marker("myapp", "MyModel")
+        diff.find_index_missing_in_model(None, {}, {}, "table")
+        assert diff.differences[0][2] == []
+
+    def test_can_detect_notnull_differ_true(self):
+        diff = make_sqldiff()
+        assert diff.can_detect_notnull_differ is True
+
+    def test_can_detect_unsigned_differ_false(self):
+        diff = make_sqldiff()
+        assert diff.can_detect_unsigned_differ is False
+
+
+@pytest.mark.django_db
+class TestSqliteSQLDiffLoadNull:
+    def test_load_null_populates_null_dict(self):
+        diff = make_sqldiff()
+        with connection.cursor() as cursor:
+            table_list = connection.introspection.get_table_list(cursor)
+        diff.db_tables = [t.name for t in table_list if t.name == "auth_user"]
+        if not diff.db_tables:
+            pytest.skip("auth_user table not available")
+        diff.load_null()
+        assert len(diff.null) > 0
+
+    def test_load_null_sets_null_flags(self):
+        diff = make_sqldiff()
+        with connection.cursor() as cursor:
+            table_list = connection.introspection.get_table_list(cursor)
+        diff.db_tables = [t.name for t in table_list]
+        diff.load_null()
+        # All values should be booleans
+        for value in diff.null.values():
+            assert isinstance(value, bool)
+
+
+@pytest.mark.django_db
+class TestSqliteSQLDiffGetFieldDbType:
+    def test_returns_none_when_super_returns_none(self):
+        diff = make_sqldiff()
+        diff.add_app_model_marker("myapp", "MyModel")
+        with patch.object(SQLDiff, "get_field_db_type", return_value=None):
+            result = diff.get_field_db_type(("col", 12, None, None, None, None, False))
+            assert result is None
+
+    def test_returns_db_type_without_field(self):
+        diff = make_sqldiff()
+        diff.add_app_model_marker("myapp", "MyModel")
+        with patch.object(SQLDiff, "get_field_db_type", return_value="varchar(100)"):
+            result = diff.get_field_db_type(("col", 12, None, 100, None, None, False))
+            assert result == "varchar(100)"
+
+    def test_char_field_char_correction(self):
+        diff = make_sqldiff()
+        diff.add_app_model_marker("myapp", "MyModel")
+        from django.contrib.auth.models import User
+        field = User._meta.get_field("username")
+        with patch.object(SQLDiff, "get_field_db_type", return_value="varchar(150)"):
+            with patch.object(diff, "get_field_model_type", return_value="char(150)"):
+                result = diff.get_field_db_type(
+                    ("username", 12, None, 150, None, None, False), field, "auth_user"
+                )
+                assert result == "char(150)"
+
+
+# ---- Tests for sql_to_dict ----
+
+@pytest.mark.django_db
+class TestSqlToDict:
+    def test_returns_list_of_dicts(self):
+        diff = make_sqldiff()
+        result = diff.sql_to_dict(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name=%s",
+            ["auth_user"],
+        )
+        assert isinstance(result, list)
+        if result:
+            assert isinstance(result[0], dict)
+
+    def test_empty_result(self):
+        diff = make_sqldiff()
+        result = diff.sql_to_dict(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name=%s",
+            ["nonexistent_table_xyz"],
+        )
+        assert result == []
+
+    def test_format_field_names_called(self):
+        diff = make_sqldiff()
+        called = []
+        original = diff.format_field_names
+
+        def tracking_format(names):
+            called.append(True)
+            return original(names)
+
+        diff.format_field_names = tracking_format
+        diff.sql_to_dict(
+            "SELECT name FROM sqlite_master WHERE type='table' LIMIT 1", []
+        )
+        assert called
+
+
+# ---- Tests for find_unique_missing_in_db (SqliteSQLDiff) ----
+
+@pytest.mark.django_db
+class TestSqliteFindUniqueMissingInDb:
+    def test_no_unique_fields_no_differences(self):
+        from django.contrib.contenttypes.models import ContentType
+        diff = make_sqldiff()
+        diff.add_app_model_marker("contenttypes", "ContentType")
+        # table_constraints with no unique constraints
+        diff.find_unique_missing_in_db(
+            ContentType._meta, {}, {}, "django_content_type"
+        )
+        # Should complete without error
+
+
+# ---- Tests for print_diff ----
+
+class TestPrintDiff:
+    def test_print_diff_sql_mode_delegates(self):
+        diff = make_sqldiff(sql=True)
+        diff.differences = []
+        diff.has_differences = 0
+        diff.print_diff(no_style())
+        # should not raise
+
+    def test_print_diff_text_mode_delegates(self):
+        diff = make_sqldiff(sql=False)
+        diff.differences = []
+        diff.has_differences = 0
+        diff.print_diff(no_style())
+        # should not raise
+
+
+class TestPrintDiffText:
+    def test_notnull_notice_when_cannot_detect(self):
+        opts = make_options(sql=False)
+        diff = GenericSQLDiff([], opts, stdout=io.StringIO(), stderr=io.StringIO())
+        diff.differences = []
+        diff.print_diff_text(no_style())
+        output = diff.stdout.getvalue()
+        assert "notnull" in output.lower() or "Detecting" in output
+
+    def test_unsigned_notice_when_cannot_detect(self):
+        opts = make_options(sql=False)
+        diff = GenericSQLDiff([], opts, stdout=io.StringIO(), stderr=io.StringIO())
+        diff.differences = []
+        diff.print_diff_text(no_style())
+        output = diff.stdout.getvalue()
+        assert "unsigned" in output.lower() or "Detecting" in output
+
+    def test_prints_differences_non_dense(self):
+        diff = make_sqldiff(sql=False)
+        diff.differences = [
+            ("myapp", "MyModel", [("error", ("test error here",))])
+        ]
+        diff.print_diff_text(no_style())
+        output = diff.stdout.getvalue()
+        assert "myapp" in output
+        assert "MyModel" in output
+
+    def test_prints_differences_dense(self):
+        diff = make_sqldiff(sql=False, dense_output=True)
+        diff.differences = [
+            ("myapp", "MyModel", [("error", ("test error here",))])
+        ]
+        diff.print_diff_text(no_style())
+        output = diff.stdout.getvalue()
+        assert "myapp" in output
+
+    def test_skips_empty_diffs(self):
+        diff = make_sqldiff(sql=False)
+        diff.differences = [("myapp", "MyModel", [])]
+        diff.print_diff_text(no_style())
+        output = diff.stdout.getvalue()
+        assert "MyModel" not in output
+
+    def test_dense_without_app_label(self):
+        diff = make_sqldiff(sql=False, dense_output=True)
+        diff.differences = [
+            (None, None, [("error", ("some error",))])
+        ]
+        diff.print_diff_text(no_style())
+        # should not raise
+
+
+class TestPrintDiffSql:
+    def test_no_differences_outputs_no_diff(self):
+        diff = make_sqldiff(sql=True)
+        diff.differences = []
+        diff.has_differences = 0
+        diff.print_diff_sql(no_style())
+        output = diff.stdout.getvalue()
+        assert "No differences" in output
+
+    def test_no_differences_dense_no_output(self):
+        diff = make_sqldiff(sql=True, dense_output=True)
+        diff.differences = []
+        diff.has_differences = 0
+        diff.print_diff_sql(no_style())
+        # dense mode suppresses "No differences"
+        output = diff.stdout.getvalue()
+        assert "BEGIN" not in output
+
+    def test_with_differences_outputs_begin_commit(self):
+        diff = make_sqldiff(sql=True)
+        diff.differences = [
+            ("myapp", "MyModel", [("error", ("test error",))])
+        ]
+        diff.has_differences = 1
+        diff.print_diff_sql(no_style())
+        output = diff.stdout.getvalue()
+        assert "BEGIN" in output
+        assert "COMMIT" in output
+
+    def test_with_differences_non_dense_shows_app_model(self):
+        diff = make_sqldiff(sql=True)
+        diff.differences = [
+            ("myapp", "MyModel", [("error", ("test error",))])
+        ]
+        diff.has_differences = 1
+        diff.print_diff_sql(no_style())
+        output = diff.stdout.getvalue()
+        assert "myapp" in output
+        assert "MyModel" in output
+
+    def test_notnull_notice_when_cannot_detect(self):
+        opts = make_options(sql=True)
+        diff = GenericSQLDiff([], opts, stdout=io.StringIO(), stderr=io.StringIO())
+        diff.differences = []
+        diff.has_differences = 0
+        diff.print_diff_sql(no_style())
+        output = diff.stdout.getvalue()
+        assert "notnull" in output.lower() or "Detecting" in output
+
+    def test_with_differences_dense(self):
+        diff = make_sqldiff(sql=True, dense_output=True)
+        diff.differences = [
+            ("myapp", "MyModel", [("error", ("test error",))])
+        ]
+        diff.has_differences = 1
+        diff.print_diff_sql(no_style())
+        output = diff.stdout.getvalue()
+        assert "BEGIN" in output
+
+    def test_skips_empty_diffs(self):
+        diff = make_sqldiff(sql=True)
+        diff.differences = [("myapp", "MyModel", [])]
+        diff.has_differences = 1
+        diff.print_diff_sql(no_style())
+        output = diff.stdout.getvalue()
+        assert "MyModel" not in output
+
+
+# ---- Tests for Command ----
+
+class TestCommandInit:
+    def test_exit_code_starts_at_1(self):
+        cmd = Command()
+        assert cmd.exit_code == 1
+
+
+class TestCommandAddArguments:
+    def test_app_label_argument(self):
+        cmd = Command()
+        parser = ArgumentParser()
+        cmd.add_arguments(parser)
+        args = parser.parse_args(["myapp"])
+        assert args.app_label == ["myapp"]
+
+    def test_all_applications_default_false(self):
+        cmd = Command()
+        parser = ArgumentParser()
+        cmd.add_arguments(parser)
+        args = parser.parse_args([])
+        assert args.all_applications is False
+
+    def test_all_applications_short_flag(self):
+        cmd = Command()
+        parser = ArgumentParser()
+        cmd.add_arguments(parser)
+        args = parser.parse_args(["-a"])
+        assert args.all_applications is True
+
+    def test_all_applications_long_flag(self):
+        cmd = Command()
+        parser = ArgumentParser()
+        cmd.add_arguments(parser)
+        args = parser.parse_args(["--all-applications"])
+        assert args.all_applications is True
+
+    def test_dense_output_default_false(self):
+        cmd = Command()
+        parser = ArgumentParser()
+        cmd.add_arguments(parser)
+        args = parser.parse_args([])
+        assert args.dense_output is False
+
+    def test_dense_output_short_flag(self):
+        cmd = Command()
+        parser = ArgumentParser()
+        cmd.add_arguments(parser)
+        args = parser.parse_args(["-d"])
+        assert args.dense_output is True
+
+    def test_only_existing_default_true(self):
+        cmd = Command()
+        parser = ArgumentParser()
+        cmd.add_arguments(parser)
+        args = parser.parse_args([])
+        assert args.only_existing is True
+
+    def test_not_only_existing_flag(self):
+        cmd = Command()
+        parser = ArgumentParser()
+        cmd.add_arguments(parser)
+        args = parser.parse_args(["-e"])
+        assert args.only_existing is False
+
+    def test_sql_default_true(self):
+        cmd = Command()
+        parser = ArgumentParser()
+        cmd.add_arguments(parser)
+        args = parser.parse_args([])
+        assert args.sql is True
+
+    def test_output_text_flag(self):
+        cmd = Command()
+        parser = ArgumentParser()
+        cmd.add_arguments(parser)
+        args = parser.parse_args(["-t"])
+        assert args.sql is False
+
+    def test_include_proxy_models_default_false(self):
+        cmd = Command()
+        parser = ArgumentParser()
+        cmd.add_arguments(parser)
+        args = parser.parse_args([])
+        assert args.include_proxy_models is False
+
+    def test_include_proxy_models_flag(self):
+        cmd = Command()
+        parser = ArgumentParser()
+        cmd.add_arguments(parser)
+        args = parser.parse_args(["--include-proxy-models"])
+        assert args.include_proxy_models is True
+
+    def test_include_defaults_default_false(self):
+        cmd = Command()
+        parser = ArgumentParser()
+        cmd.add_arguments(parser)
+        args = parser.parse_args([])
+        assert args.include_defaults is False
+
+    def test_include_defaults_flag(self):
+        cmd = Command()
+        parser = ArgumentParser()
+        cmd.add_arguments(parser)
+        args = parser.parse_args(["--include-defaults"])
+        assert args.include_defaults is True
+
+    def test_multiple_app_labels(self):
+        cmd = Command()
+        parser = ArgumentParser()
+        cmd.add_arguments(parser)
+        args = parser.parse_args(["app1", "app2"])
+        assert args.app_label == ["app1", "app2"]
+
+
+# ---- Tests for DATABASE_SQLDIFF_CLASSES ----
+
+class TestDatabaseSqldiffClasses:
+    def test_sqlite3_uses_sqlite_diff(self):
+        assert DATABASE_SQLDIFF_CLASSES["sqlite3"] is SqliteSQLDiff
+
+    def test_mysql_uses_mysql_diff(self):
+        assert DATABASE_SQLDIFF_CLASSES["mysql"] is MySQLDiff
+
+    def test_postgresql_uses_postgresql_diff(self):
+        assert DATABASE_SQLDIFF_CLASSES["postgresql"] is PostgresqlSQLDiff
+
+    def test_postgresql_psycopg2_uses_postgresql_diff(self):
+        assert DATABASE_SQLDIFF_CLASSES["postgresql_psycopg2"] is PostgresqlSQLDiff
+
+    def test_oracle_uses_generic_diff(self):
+        assert DATABASE_SQLDIFF_CLASSES["oracle"] is GenericSQLDiff
+
+    def test_postgis_uses_postgresql_diff(self):
+        assert DATABASE_SQLDIFF_CLASSES["postgis"] is PostgresqlSQLDiff
+
+
+# ---- Tests for PostgresqlSQLDiff data_types_reverse_override ----
+
+class TestPostgresqlSQLDiffGetDataTypesReverseOverride:
+    def test_returns_dict_with_char_field(self):
+        opts = make_options()
+        diff = PostgresqlSQLDiff([], opts, stdout=io.StringIO(), stderr=io.StringIO())
+        result = diff.get_data_types_reverse_override()
+        assert 1042 in result
+        assert result[1042] == "CharField"
+
+    def test_returns_lambda_for_array_type(self):
+        opts = make_options()
+        diff = PostgresqlSQLDiff([], opts, stdout=io.StringIO(), stderr=io.StringIO())
+        result = diff.get_data_types_reverse_override()
+        assert 1000 in result
+        assert callable(result[1000])
+
+
+# ---- Tests for PostgresqlSQLDiff.get_data_type_arrayfield ----
+
+class TestPostgresqlGetDataTypeArrayfield:
+    def test_returns_array_field_dict(self):
+        opts = make_options()
+        diff = PostgresqlSQLDiff([], opts, stdout=io.StringIO(), stderr=io.StringIO())
+        result = diff.get_data_type_arrayfield("BooleanField")
+        assert result["name"] == "django.contrib.postgres.fields.ArrayField"
+        assert "base_field" in result["kwargs"]
+
+
+# ---- Tests for PostgresqlSQLDiff.load_unsigned ----
+
+class TestPostgresqlLoadUnsigned:
+    def test_load_unsigned_noop(self):
+        opts = make_options()
+        diff = PostgresqlSQLDiff([], opts, stdout=io.StringIO(), stderr=io.StringIO())
+        diff.load_unsigned()  # should not raise
+        assert diff.unsigned == set()
+
+
+# ---- Tests for find_field_missing_in_db ----
+
+@pytest.mark.django_db
+class TestFindFieldMissingInDb:
+    def test_no_missing_fields(self):
+        from django.contrib.auth.models import User
+        diff = make_sqldiff()
+        diff.add_app_model_marker("auth", "User")
+        with connection.cursor() as cursor:
+            table_description = connection.introspection.get_table_description(
+                cursor, "auth_user"
+            )
+        fieldmap = {
+            (field.db_column or field.get_attname()): field
+            for field in all_local_fields(User._meta)
+        }
+        diff.find_field_missing_in_db(fieldmap, table_description, "auth_user")
+        # No differences expected when DB matches model
+        assert diff.differences[0][2] == []
+
+    def test_detects_field_missing_in_db(self):
+        from django.contrib.auth.models import User
+        diff = make_sqldiff()
+        diff.add_app_model_marker("auth", "User")
+        with connection.cursor() as cursor:
+            table_description = connection.introspection.get_table_description(
+                cursor, "auth_user"
+            )
+        fieldmap = {
+            (field.db_column or field.get_attname()): field
+            for field in all_local_fields(User._meta)
+        }
+        # Add a fake field that doesn't exist in DB
+        fake_field = models.CharField(max_length=50)
+        fake_field.attname = "fake_field_xyz"
+        fake_field.db_column = None
+        fake_field.remote_field = None
+        fake_field.null = False
+        fieldmap["fake_field_xyz"] = fake_field
+        diff.find_field_missing_in_db(fieldmap, table_description, "auth_user")
+        diffs = diff.differences[0][2]
+        assert any(d[0] in ("field-missing-in-db", "fkey-missing-in-db") for d in diffs)
+
+
+# ---- Tests for find_differences (high-level integration) ----
+
+@pytest.mark.django_db
+class TestFindDifferences:
+    def test_find_differences_no_errors_with_auth_app(self):
+        from django.apps import apps
+        app_config = apps.get_app_config("auth")
+        app_models = list(app_config.get_models(include_auto_created=True))
+
+        diff = make_sqldiff(
+            app_models=app_models,
+            migrate_for_tests=False,
+            all_applications=False,
+        )
+        with connection.cursor() as cursor:
+            diff.cursor = cursor
+            django_tables = connection.introspection.django_table_names(
+                only_existing=True
+            )
+            diff.django_tables = django_tables
+            diff.db_tables = [
+                t.name for t in connection.introspection.get_table_list(cursor)
+            ]
+            diff.load_null()
+            diff.find_differences()
+
+        assert diff.has_differences is not None
