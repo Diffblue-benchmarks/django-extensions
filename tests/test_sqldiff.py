@@ -1036,6 +1036,155 @@ class TestFindDifferences:
         assert diff.has_differences is not None
 
 
+# ---- Tests for find_differences uncovered branches ----
+
+def _make_mock_model(app_label="myapp", db_table="myapp_mymodel", proxy=False,
+                     model_name="MyModel", order_with_respect_to=None, local_fields=None):
+    mock_model = MagicMock()
+    mock_model.__name__ = model_name
+    mock_model._meta.proxy = proxy
+    mock_model._meta.app_label = app_label
+    mock_model._meta.db_table = db_table
+    mock_model._meta.order_with_respect_to = order_with_respect_to
+    mock_model._meta.local_fields = local_fields if local_fields is not None else []
+    return mock_model
+
+
+class TestFindDifferencesUncoveredBranches:
+    def test_all_applications_detects_table_missing_in_model(self):
+        # Lines 803-805, 809: all_applications=True, table in db not in django_tables
+        diff = make_sqldiff(app_models=[], all_applications=True)
+        diff.cursor = MagicMock()
+        diff.db_tables = ["extra_table_xyz"]
+        diff.django_tables = []
+        diff.find_differences()
+        all_diffs = [d for (_, _, ds) in diff.differences for d in ds]
+        assert any(d[0] == "table-missing-in-model" and "extra_table_xyz" in d[1] for d in all_diffs)
+
+    def test_all_applications_ignores_tables_in_ignore_list(self):
+        # Lines 803-805: all_applications=True, table in IGNORE_MISSING_TABLES is not reported
+        diff = make_sqldiff(app_models=[], all_applications=True)
+        diff.cursor = MagicMock()
+        diff.db_tables = ["django_migrations"]
+        diff.django_tables = []
+        diff.find_differences()
+        all_diffs = [d for (_, _, ds) in diff.differences for d in ds]
+        assert not any(d[0] == "table-missing-in-model" and "django_migrations" in d[1] for d in all_diffs)
+
+    def test_all_applications_ignores_table_already_in_django_tables(self):
+        # Lines 803-805: table in db_tables AND in django_tables → not reported as missing
+        diff = make_sqldiff(app_models=[], all_applications=True)
+        diff.cursor = MagicMock()
+        diff.db_tables = ["auth_user"]
+        diff.django_tables = ["auth_user"]
+        diff.find_differences()
+        all_diffs = [d for (_, _, ds) in diff.differences for d in ds]
+        assert not any(d[0] == "table-missing-in-model" and "auth_user" in d[1] for d in all_diffs)
+
+    def test_skips_proxy_model_when_include_proxy_false(self):
+        # Line 818: proxy model is skipped when include_proxy_models=False
+        proxy_model = _make_mock_model(proxy=True)
+        diff = make_sqldiff(app_models=[proxy_model], all_applications=True, include_proxy_models=False)
+        diff.cursor = MagicMock()
+        diff.db_tables = []
+        diff.django_tables = []
+        diff.find_differences()
+        # Proxy model should not create any differences
+        all_diffs = [d for (_, _, ds) in diff.differences for d in ds]
+        assert all_diffs == []
+
+    def test_does_not_skip_proxy_model_when_include_proxy_true(self):
+        # Line 817 false branch: proxy model is NOT skipped when include_proxy_models=True
+        proxy_model = _make_mock_model(proxy=True)
+        diff = make_sqldiff(app_models=[proxy_model], all_applications=True, include_proxy_models=True)
+        diff.cursor = MagicMock()
+        diff.db_tables = []
+        diff.django_tables = []
+        # Proxy model has db_table="myapp_mymodel" which is not in db_tables → table-missing-in-db
+        diff.find_differences()
+        all_diffs = [d for (_, _, ds) in diff.differences for d in ds]
+        assert any(d[0] == "table-missing-in-db" for d in all_diffs)
+
+    def test_detects_table_missing_in_db(self):
+        # Lines 826-827: model's db_table is not in db_tables → table-missing-in-db
+        model = _make_mock_model(db_table="myapp_missing")
+        diff = make_sqldiff(app_models=[model], all_applications=False)
+        diff.cursor = MagicMock()
+        diff.db_tables = []
+        diff.django_tables = []
+        diff.find_differences()
+        all_diffs = [d for (_, _, ds) in diff.differences for d in ds]
+        assert any(d[0] == "table-missing-in-db" and "myapp_missing" in d[1] for d in all_diffs)
+
+    def test_get_constraints_fallback_when_introspection_has_no_method(self):
+        # Line 834: introspection has no get_constraints → self.get_constraints() called
+        model = _make_mock_model(db_table="myapp_table")
+        diff = make_sqldiff(app_models=[model], all_applications=False)
+        diff.cursor = MagicMock()
+        diff.db_tables = ["myapp_table"]
+        diff.django_tables = ["myapp_table"]
+        # Introspection without get_constraints
+        mock_introspection = MagicMock(spec=["get_table_description"])
+        mock_introspection.get_table_description.return_value = []
+        diff.introspection = mock_introspection
+        with patch.object(diff, "get_constraints", return_value={}) as mock_gc:
+            diff.find_differences()
+        mock_gc.assert_called_once_with(diff.cursor, "myapp_table", mock_introspection)
+
+    def test_order_with_respect_to_adds_order_field_to_fieldmap(self):
+        # Line 847: meta.order_with_respect_to is set → _order added to fieldmap
+        model = _make_mock_model(db_table="myapp_ordered", order_with_respect_to=True)
+        diff = make_sqldiff(app_models=[model], all_applications=False)
+        diff.cursor = MagicMock()
+        diff.db_tables = ["myapp_ordered"]
+        diff.django_tables = ["myapp_ordered"]
+        mock_introspection = MagicMock()
+        mock_introspection.get_constraints.return_value = {}
+        mock_introspection.get_table_description.return_value = []
+        diff.introspection = mock_introspection
+        captured_fieldmaps = []
+        original_find_field_missing_in_model = diff.find_field_missing_in_model
+        def capturing_find_field_missing_in_model(fieldmap, *args, **kwargs):
+            captured_fieldmaps.append(dict(fieldmap))
+            return original_find_field_missing_in_model(fieldmap, *args, **kwargs)
+        diff.find_field_missing_in_model = capturing_find_field_missing_in_model
+        diff.find_differences()
+        assert any("_order" in fm for fm in captured_fieldmaps)
+
+    def test_exception_in_get_table_description_adds_error_difference(self):
+        # Lines 853-854: exception during get_table_description → error difference added
+        model = _make_mock_model(db_table="myapp_badtable")
+        diff = make_sqldiff(app_models=[model], all_applications=False)
+        diff.cursor = MagicMock()
+        diff.db_tables = ["myapp_badtable"]
+        diff.django_tables = ["myapp_badtable"]
+        mock_introspection = MagicMock()
+        mock_introspection.get_constraints.return_value = {}
+        mock_introspection.get_table_description.side_effect = Exception("introspect boom")
+        diff.introspection = mock_introspection
+        import django_extensions.management.commands.sqldiff as sqldiff_module
+        with patch.object(sqldiff_module.transaction, "rollback") as mock_rollback:
+            diff.find_differences()
+        all_diffs = [d for (_, _, ds) in diff.differences for d in ds]
+        assert any(d[0] == "error" and "introspect boom" in d[1][0] for d in all_diffs)
+
+    def test_exception_in_get_table_description_calls_transaction_rollback(self):
+        # Lines 857-858: rollback is called and loop continues after exception
+        model = _make_mock_model(db_table="myapp_badtable2")
+        diff = make_sqldiff(app_models=[model], all_applications=False)
+        diff.cursor = MagicMock()
+        diff.db_tables = ["myapp_badtable2"]
+        diff.django_tables = ["myapp_badtable2"]
+        mock_introspection = MagicMock()
+        mock_introspection.get_constraints.return_value = {}
+        mock_introspection.get_table_description.side_effect = Exception("rollback needed")
+        diff.introspection = mock_introspection
+        import django_extensions.management.commands.sqldiff as sqldiff_module
+        with patch.object(sqldiff_module.transaction, "rollback") as mock_rollback:
+            diff.find_differences()
+        mock_rollback.assert_called_once()
+
+
 # ---- Tests for Command.execute ----
 
 class TestCommandExecute:
