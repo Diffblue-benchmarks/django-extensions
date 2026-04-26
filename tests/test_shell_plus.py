@@ -1252,3 +1252,116 @@ class TestCommandAppInit:
         }):
             result = cmd.get_jupyterlab({"no_browser": False})
         assert callable(result)
+
+
+# ---------------------------------------------------------------------------
+# Command.get_jupyterlab – uncovered branches
+# ---------------------------------------------------------------------------
+
+class TestCommandGetJupyterlabUncoveredBranches:
+    def test_get_jupyterlab_notebook_import_error_sets_notebookapp_none(self):
+        """Lines 378-379: notebook.notebookapp ImportError → NotebookApp = None → app_init = LabApp.initialize_server (line 382)."""
+        cmd = Command()
+
+        class FakeLabApp:
+            initialize_server = MagicMock()
+
+        mock_labapp_mod = MagicMock()
+        mock_labapp_mod.LabApp = FakeLabApp
+
+        with patch.dict("sys.modules", {
+            "jupyterlab": MagicMock(),
+            "jupyterlab.labapp": mock_labapp_mod,
+            "notebook": None,
+            "notebook.notebookapp": None,
+        }):
+            result = cmd.get_jupyterlab({"no_browser": False})
+        assert callable(result)
+
+    def test_get_jupyterlab_labapp_not_subclass_uses_initialize_server(self):
+        """Line 382: LabApp is NOT a subclass of NotebookApp → app_init = LabApp.initialize_server."""
+        cmd = Command()
+
+        class FakeNotebookApp:
+            pass
+
+        class FakeLabApp:
+            initialize_server = MagicMock()
+
+        mock_labapp_mod = MagicMock()
+        mock_labapp_mod.LabApp = FakeLabApp
+        mock_notebookapp_mod = MagicMock()
+        mock_notebookapp_mod.NotebookApp = FakeNotebookApp
+
+        with patch.dict("sys.modules", {
+            "jupyterlab": MagicMock(),
+            "jupyterlab.labapp": mock_labapp_mod,
+            "notebook": MagicMock(),
+            "notebook.notebookapp": mock_notebookapp_mod,
+        }):
+            result = cmd.get_jupyterlab({"no_browser": False})
+        assert callable(result)
+
+    def test_get_jupyterlab_run_jupyterlab_calls_run_notebookapp(self):
+        """Line 391: Calling the returned run_jupyterlab() invokes self.run_notebookapp."""
+        cmd = Command()
+
+        class FakeLabApp:
+            initialize_server = MagicMock()
+
+        mock_labapp_mod = MagicMock()
+        mock_labapp_mod.LabApp = FakeLabApp
+
+        with patch.dict("sys.modules", {
+            "jupyterlab": MagicMock(),
+            "jupyterlab.labapp": mock_labapp_mod,
+            "notebook": None,
+            "notebook.notebookapp": None,
+        }):
+            run_jupyterlab = cmd.get_jupyterlab({"no_browser": False})
+
+        with patch.object(cmd, "run_notebookapp") as mock_run:
+            run_jupyterlab()
+        mock_run.assert_called_once()
+        _, call_kwargs = mock_run.call_args
+        assert call_kwargs.get("history") is False
+
+    def test_get_jupyterlab_app_init_body_when_subclass(self):
+        """Lines 386-388: When LabApp IS a subclass, app_init calls LabApp.instance().initialize()."""
+        cmd = Command()
+
+        mock_instance = MagicMock()
+
+        class FakeNotebookApp:
+            pass
+
+        class FakeLabApp(FakeNotebookApp):
+            @classmethod
+            def instance(cls):
+                return mock_instance
+
+        mock_labapp_mod = MagicMock()
+        mock_labapp_mod.LabApp = FakeLabApp
+        mock_notebookapp_mod = MagicMock()
+        mock_notebookapp_mod.NotebookApp = FakeNotebookApp
+
+        captured = {}
+
+        def fake_run_notebookapp(app_init, options, history):
+            captured["app_init"] = app_init
+
+        with patch.dict("sys.modules", {
+            "jupyterlab": MagicMock(),
+            "jupyterlab.labapp": mock_labapp_mod,
+            "notebook": MagicMock(),
+            "notebook.notebookapp": mock_notebookapp_mod,
+        }):
+            run_jupyterlab = cmd.get_jupyterlab({"no_browser": False})
+
+        with patch.object(cmd, "run_notebookapp", fake_run_notebookapp):
+            run_jupyterlab()
+
+        assert "app_init" in captured
+        result = captured["app_init"](["--some-arg"])
+        mock_instance.initialize.assert_called_once_with(["--some-arg"])
+        assert result is mock_instance
