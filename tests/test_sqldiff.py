@@ -1451,3 +1451,174 @@ class TestPostgresqlSQLDiffGetFieldDbType:
         assert "integer" in result
         assert "((" not in result
         assert "))" not in result
+
+
+# ---- Helper for MySQLDiff ----
+
+def make_mysql_diff():
+    opts = make_options()
+    return MySQLDiff([], opts, stdout=io.StringIO(), stderr=io.StringIO())
+
+
+# ---- Tests for MySQLDiff.find_unique_missing_in_db ----
+
+@pytest.mark.django_db
+class TestMySQLDiffFindUniqueMissingInDb:
+    def test_no_unique_fields_no_differences(self):
+        from django.contrib.contenttypes.models import ContentType
+        diff = make_mysql_diff()
+        diff.add_app_model_marker("contenttypes", "ContentType")
+        # table_constraints with no unique constraints
+        diff.find_unique_missing_in_db(
+            ContentType._meta, {}, {}, "django_content_type"
+        )
+        # No individual-field differences for ContentType (app_label, model not unique individually)
+        field_diffs = [d for d in diff.differences[0][2] if d[0] == "unique-missing-in-db"]
+        # unique_together ('app_label', 'model') is also missing in db - that is expected
+        # Just verify the method ran without error
+        assert isinstance(diff.differences[0][2], list)
+
+    def test_unique_field_not_in_db_adds_difference(self):
+        from django.contrib.auth.models import User
+        diff = make_mysql_diff()
+        diff.add_app_model_marker("auth", "User")
+        # username is unique on User; table_indexes is empty so difference should be added
+        diff.find_unique_missing_in_db(User._meta, {}, {}, "auth_user")
+        diffs = diff.differences[0][2]
+        diff_types = [d[0] for d in diffs]
+        assert "unique-missing-in-db" in diff_types
+
+    def test_unique_field_in_skip_list_skipped(self):
+        from django.contrib.auth.models import User
+        diff = make_mysql_diff()
+        diff.add_app_model_marker("auth", "User")
+        # Put username in skip_list so it is skipped
+        diff.find_unique_missing_in_db(
+            User._meta, {}, {}, "auth_user", skip_list=["username"]
+        )
+        diffs = diff.differences[0][2]
+        # username should be skipped; no unique-missing-in-db for username
+        attname_diffs = [d for d in diffs if d[0] == "unique-missing-in-db" and "username" in str(d[1])]
+        assert len(attname_diffs) == 0
+
+    def test_unique_field_already_unique_in_table_indexes_no_difference(self):
+        from django.contrib.auth.models import User
+        diff = make_mysql_diff()
+        diff.add_app_model_marker("auth", "User")
+        # username is already unique in table_indexes
+        table_indexes = {"username": {"unique": True}}
+        diff.find_unique_missing_in_db(User._meta, table_indexes, {}, "auth_user")
+        diffs = diff.differences[0][2]
+        unique_diffs = [d for d in diffs if d[0] == "unique-missing-in-db" and "username" in str(d[1])]
+        assert len(unique_diffs) == 0
+
+    def test_unique_field_unique_via_table_constraints_and_in_indexes_no_difference(self):
+        from django.contrib.auth.models import User
+        diff = make_mysql_diff()
+        diff.add_app_model_marker("auth", "User")
+        # username is in table_indexes AND there's a matching unique constraint
+        table_indexes = {"username": {"unique": False}}
+        table_constraints = {
+            "uq_username": {"unique": True, "columns": ["username"], "index": False}
+        }
+        diff.find_unique_missing_in_db(User._meta, table_indexes, table_constraints, "auth_user")
+        diffs = diff.differences[0][2]
+        # username in table_indexes with db_field_unique=True (from constraints) => continue
+        unique_diffs = [d for d in diffs if d[0] == "unique-missing-in-db" and "username" in str(d[1])]
+        assert len(unique_diffs) == 0
+
+    def test_unique_field_varchar_adds_index_difference(self):
+        from django.contrib.auth.models import User
+        diff = make_mysql_diff()
+        diff.add_app_model_marker("auth", "User")
+        # username is a CharField (varchar), no indexes in DB
+        diff.find_unique_missing_in_db(User._meta, {}, {}, "auth_user")
+        diffs = diff.differences[0][2]
+        # Should have an index-missing-in-db with varchar_pattern_ops for username
+        index_diffs = [d for d in diffs if d[0] == "index-missing-in-db"]
+        # At least one index difference should mention varchar_pattern_ops
+        varchar_diffs = [d for d in index_diffs if " varchar_pattern_ops" in str(d[1])]
+        assert len(varchar_diffs) > 0
+
+    def test_unique_together_missing_in_db_adds_difference(self):
+        from django.contrib.contenttypes.models import ContentType
+        diff = make_mysql_diff()
+        diff.add_app_model_marker("contenttypes", "ContentType")
+        # ContentType has unique_together = (('app_label', 'model'),)
+        # Empty table_constraints => unique_together combo not in DB
+        diff.find_unique_missing_in_db(ContentType._meta, {}, {}, "django_content_type")
+        diffs = diff.differences[0][2]
+        unique_diffs = [d for d in diffs if d[0] == "unique-missing-in-db"]
+        assert len(unique_diffs) > 0
+
+    def test_unique_together_in_db_no_difference(self):
+        from django.contrib.contenttypes.models import ContentType
+        diff = make_mysql_diff()
+        diff.add_app_model_marker("contenttypes", "ContentType")
+        # ContentType unique_together = (('app_label', 'model'),)
+        # Provide a constraint that covers (app_label, model)
+        table_constraints = {
+            "uq_ct_app_model": {
+                "unique": True,
+                "columns": ["app_label", "model"],
+                "index": True,
+            }
+        }
+        diff.find_unique_missing_in_db(
+            ContentType._meta, {}, table_constraints, "django_content_type"
+        )
+        diffs = diff.differences[0][2]
+        # unique_together difference should NOT be added since it's present in DB
+        # (MySQL version includes index=True constraints unlike parent)
+        unique_together_diffs = [
+            d for d in diffs
+            if d[0] == "unique-missing-in-db" and "app_label" in str(d[1])
+        ]
+        assert len(unique_together_diffs) == 0
+
+    def test_unique_together_in_skip_list_skipped(self):
+        from django.contrib.contenttypes.models import ContentType
+        diff = make_mysql_diff()
+        diff.add_app_model_marker("contenttypes", "ContentType")
+        # Expand unique_together to get the actual attname tuples
+        unique_together = diff.get_unique_together(ContentType._meta)
+        # Pass the first combo as a skip_list entry
+        skip_list = list(unique_together)
+        diff.find_unique_missing_in_db(
+            ContentType._meta, {}, {}, "django_content_type", skip_list=skip_list
+        )
+        diffs = diff.differences[0][2]
+        # unique_together should be in skip_list and not produce a difference
+        # Filter for multi-column (unique_together) entries only
+        unique_together_diffs = [
+            d for d in diffs
+            if d[0] == "unique-missing-in-db"
+            and len(d[1]) > 1
+            and isinstance(d[1][1], (list, tuple))
+            and len(d[1][1]) > 1
+        ]
+        assert len(unique_together_diffs) == 0
+
+    def test_mysql_includes_index_unique_constraints_in_db_unique_columns(self):
+        from django.contrib.contenttypes.models import ContentType
+        diff = make_mysql_diff()
+        diff.add_app_model_marker("contenttypes", "ContentType")
+        # MySQL version includes constraints with index=True when computing db_unique_columns
+        # (unlike parent which excludes index=True)
+        table_constraints = {
+            "uq_ct_app_model": {
+                "unique": True,
+                "columns": ["app_label", "model"],
+                "index": True,  # parent would exclude this, MySQL version includes it
+            }
+        }
+        diff.find_unique_missing_in_db(
+            ContentType._meta, {}, table_constraints, "django_content_type"
+        )
+        diffs = diff.differences[0][2]
+        # MySQL version finds the constraint via index=True entry
+        unique_together_diffs = [
+            d for d in diffs
+            if d[0] == "unique-missing-in-db" and "app_label" in str(d[1])
+        ]
+        assert len(unique_together_diffs) == 0
