@@ -1,6 +1,8 @@
 import warnings
+import traceback
 import pytest
 import django.core.management.color as color
+from unittest.mock import patch
 
 from django_extensions.management.shells import (
     get_app_name,
@@ -258,3 +260,47 @@ def test_import_objects_app_prefixes(settings):
     options = {"quiet_load": True, "dont_load": []}
     result = import_objects(options, STYLE)
     assert isinstance(result, dict)
+
+
+# ---- perform_automatic_imports (lines 340-344, 351) ----
+
+@pytest.mark.django_db
+def test_perform_automatic_imports_not_quiet_prints_model_imports(settings, capsys):
+    """Covers line 351: print inside `if not quiet_load` after successful model imports."""
+    settings.SHELL_PLUS_DJANGO_IMPORTS = False
+    options = {"quiet_load": False, "dont_load": []}
+    import_objects(options, STYLE)
+    captured = capsys.readouterr()
+    assert "from" in captured.out
+
+
+@pytest.mark.django_db
+def test_perform_automatic_imports_import_error_not_quiet(settings, capsys):
+    """Covers lines 340-344: ImportError path with quiet_load=False prints error message."""
+    settings.SHELL_PLUS_DJANGO_IMPORTS = False
+    options = {"quiet_load": False, "dont_load": [], "traceback": False}
+    with patch("django_extensions.management.shells.import_string", side_effect=ImportError("test error")):
+        import_objects(options, STYLE)
+    captured = capsys.readouterr()
+    assert "Failed to import" in captured.out
+
+
+@pytest.mark.django_db
+def test_perform_automatic_imports_import_error_quiet(settings):
+    """Covers lines 340-341, 343: ImportError path with quiet_load=True suppresses output."""
+    settings.SHELL_PLUS_DJANGO_IMPORTS = False
+    options = {"quiet_load": True, "dont_load": [], "traceback": False}
+    with patch("django_extensions.management.shells.import_string", side_effect=ImportError("test error")):
+        result = import_objects(options, STYLE)
+    assert isinstance(result, dict)
+
+
+@pytest.mark.django_db
+def test_perform_automatic_imports_import_error_with_traceback(settings):
+    """Covers lines 340-342: ImportError path with traceback=True calls traceback.print_exc."""
+    settings.SHELL_PLUS_DJANGO_IMPORTS = False
+    options = {"quiet_load": True, "dont_load": [], "traceback": True}
+    with patch("django_extensions.management.shells.import_string", side_effect=ImportError("test error")):
+        with patch("django_extensions.management.shells.traceback.print_exc") as mock_print_exc:
+            import_objects(options, STYLE)
+    mock_print_exc.assert_called()
