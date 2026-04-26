@@ -562,6 +562,183 @@ class TestCommandUploadS3:
         captured = capsys.readouterr()
         assert "test.txt" in captured.out
 
+    def test_upload_s3_skips_directory_entries_in_names(self):
+        """Entries in names that are directories should be skipped (line 379)."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self.command.DIRECTORIES = [tmpdir]
+            subdir = os.path.join(tmpdir, "subdir")
+            os.makedirs(subdir)
+            self.command.upload_s3(
+                self._arg(tmpdir),
+                tmpdir,
+                ["subdir"],
+                [],
+            )
+        assert self.command.upload_count == 0
+
+    def test_upload_s3_no_content_type_uses_octet_stream(self):
+        """Unknown content type falls back to application/octet-stream (line 414)."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self.command.DIRECTORIES = [tmpdir]
+            test_file = os.path.join(tmpdir, "test.unknownextxyz")
+            with open(test_file, "wb") as f:
+                f.write(b"binary data")
+            with patch("mimetypes.guess_type", return_value=(None, None)):
+                self.command.upload_s3(
+                    self._arg(tmpdir),
+                    tmpdir,
+                    ["test.unknownextxyz"],
+                    [],
+                )
+        call_args = self.mock_key.set_contents_from_string.call_args
+        headers = call_args[0][1]
+        assert headers["Content-Type"] == "application/octet-stream"
+
+    def test_upload_s3_skip_verbosity_message(self, capsys):
+        """Verbosity>1 print when file skipped due to s3 being newer (line 400)."""
+        self.command.do_force = False
+        self.command.verbosity = 2
+        mock_s3_key = MagicMock()
+        mock_s3_key.last_modified = "Mon, 01 Jan 2030 00:00:00 GMT"
+        self.mock_bucket.get_key.return_value = mock_s3_key
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self.command.DIRECTORIES = [tmpdir]
+            test_file = os.path.join(tmpdir, "test.txt")
+            with open(test_file, "w") as f:
+                f.write("hello world")
+            self.command.upload_s3(
+                self._arg(tmpdir),
+                tmpdir,
+                ["test.txt"],
+                [],
+            )
+        captured = capsys.readouterr()
+        assert "hasn't been modified" in captured.out
+        assert self.command.skip_count == 1
+
+    def test_upload_s3_gzip_compresses_large_css_file(self):
+        """do_gzip=True compresses large CSS file and sets Content-Encoding (lines 422-429)."""
+        self.command.do_gzip = True
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self.command.DIRECTORIES = [tmpdir]
+            test_file = os.path.join(tmpdir, "style.css")
+            with open(test_file, "wb") as f:
+                f.write(b"body { color: red; } " * 100)
+            with patch.object(self.command, "compress_string", return_value=b"compressed"):
+                self.command.upload_s3(
+                    self._arg(tmpdir),
+                    tmpdir,
+                    ["style.css"],
+                    [],
+                )
+        call_args = self.mock_key.set_contents_from_string.call_args
+        headers = call_args[0][1]
+        assert headers.get("Content-Encoding") == "gzip"
+
+    def test_upload_s3_gzip_rename_appends_extension(self):
+        """rename_gzip=True appends SYNC_S3_RENAME_GZIP_EXT to file_key (line 428)."""
+        self.command.do_gzip = True
+        self.command.rename_gzip = True
+        self.command.SYNC_S3_RENAME_GZIP_EXT = ".gz"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self.command.DIRECTORIES = [tmpdir]
+            test_file = os.path.join(tmpdir, "style.css")
+            with open(test_file, "wb") as f:
+                f.write(b"body { color: red; } " * 100)
+            with patch.object(self.command, "compress_string", return_value=b"compressed"):
+                self.command.upload_s3(
+                    self._arg(tmpdir),
+                    tmpdir,
+                    ["style.css"],
+                    [],
+                )
+        assert self.mock_key.name.endswith(".gz")
+
+    def test_upload_s3_gzip_prints_size_info(self, capsys):
+        """verbosity>1 prints gzip size info (lines 430-434)."""
+        self.command.do_gzip = True
+        self.command.verbosity = 2
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self.command.DIRECTORIES = [tmpdir]
+            test_file = os.path.join(tmpdir, "style.css")
+            with open(test_file, "wb") as f:
+                f.write(b"body { color: red; } " * 100)
+            with patch.object(self.command, "compress_string", return_value=b"compressed"):
+                self.command.upload_s3(
+                    self._arg(tmpdir),
+                    tmpdir,
+                    ["style.css"],
+                    [],
+                )
+        captured = capsys.readouterr()
+        assert "gzipped" in captured.out
+
+    def test_upload_s3_expires_sets_headers(self):
+        """do_expires=True sets Expires and Cache-Control headers (lines 437-448)."""
+        self.command.do_expires = True
+        mock_utils = MagicMock()
+        mock_utils.formatdate.return_value = "Thu, 01 Jan 2099 00:00:00 GMT"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self.command.DIRECTORIES = [tmpdir]
+            test_file = os.path.join(tmpdir, "style.css")
+            with open(test_file, "w") as f:
+                f.write("body {}")
+            with patch("email.Utils", mock_utils, create=True):
+                self.command.upload_s3(
+                    self._arg(tmpdir),
+                    tmpdir,
+                    ["style.css"],
+                    [],
+                )
+        call_args = self.mock_key.set_contents_from_string.call_args
+        headers = call_args[0][1]
+        assert "Expires" in headers
+        assert "Cache-Control" in headers
+
+    def test_upload_s3_expires_verbosity_prints_info(self, capsys):
+        """verbosity>1 prints expires and cache-control info (lines 449-451)."""
+        self.command.do_expires = True
+        self.command.verbosity = 2
+        mock_utils = MagicMock()
+        mock_utils.formatdate.return_value = "Thu, 01 Jan 2099 00:00:00 GMT"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self.command.DIRECTORIES = [tmpdir]
+            test_file = os.path.join(tmpdir, "style.css")
+            with open(test_file, "w") as f:
+                f.write("body {}")
+            with patch("email.Utils", mock_utils, create=True):
+                self.command.upload_s3(
+                    self._arg(tmpdir),
+                    tmpdir,
+                    ["style.css"],
+                    [],
+                )
+        captured = capsys.readouterr()
+        assert "expires" in captured.out
+        assert "cache-control" in captured.out
+
+    def test_upload_s3_general_exception_reraises(self):
+        """Non-S3CreateError exceptions are re-raised (lines 460-462)."""
+        class FakeS3CreateError(Exception):
+            pass
+
+        mock_boto = MagicMock()
+        mock_boto.exception.S3CreateError = FakeS3CreateError
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self.command.DIRECTORIES = [tmpdir]
+            test_file = os.path.join(tmpdir, "test.txt")
+            with open(test_file, "w") as f:
+                f.write("hello world")
+            self.mock_key.set_contents_from_string.side_effect = RuntimeError("unexpected")
+            with patch("django_extensions.management.commands.sync_s3.boto", mock_boto, create=True):
+                with pytest.raises(RuntimeError, match="unexpected"):
+                    self.command.upload_s3(
+                        self._arg(tmpdir),
+                        tmpdir,
+                        ["test.txt"],
+                        [],
+                    )
+
 
 class TestCommandCompressString:
     @pytest.mark.skip(reason="compress_string uses io.StringIO which is incompatible with gzip binary writes in Python 3")
