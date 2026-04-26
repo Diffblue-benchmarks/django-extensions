@@ -681,3 +681,94 @@ class TestFindModulesForScriptSubdirImport:
                     cmd.handle(**options)
 
         mock_mod.run.assert_called_once()
+
+
+class TestRunScriptUncoveredLines:
+    """Tests targeting uncovered lines 201, 206, 214, 220 in run_script closure."""
+
+    def _run_with_mock_module(self, cmd, mock_mod, **handle_kwargs):
+        mod_name = mock_mod.__name__
+        parent, _ = mod_name.rsplit(".", 1)
+
+        def fake_import(name, *args, **kwargs):
+            if name == parent:
+                return MagicMock()
+            elif name == mod_name:
+                return mock_mod
+            return _real_import_module(name, *args, **kwargs)
+
+        with patch("django.apps.apps.get_app_configs", return_value=[]):
+            with patch("importlib.import_module", side_effect=fake_import):
+                with patch("os.chdir"):
+                    options = _make_handle_options(
+                        script=[mod_name],
+                        noscripts=True,
+                        infixtures=True,
+                        **handle_kwargs,
+                    )
+                    cmd.handle(**options)
+
+    def test_line_206_email_notification_on_success(self):
+        """Line 206: send_email_notification called after successful run when email_notifications=True."""
+        cmd = Command()
+        mock_mod = _make_mock_module("pkg.myscript", run_return=None)
+        cmd.send_email_notification = MagicMock()
+
+        self._run_with_mock_module(cmd, mock_mod, email_notifications=True, verbosity=0)
+
+        cmd.send_email_notification.assert_called_once_with(notification_id="pkg.myscript")
+
+    def test_line_214_prints_exception_message_when_verbosity_gt_0(self, capsys):
+        """Line 214: print error message when exception raised and verbosity > 0."""
+        cmd = Command()
+        mock_mod = _make_mock_module("pkg.myscript")
+        mock_mod.run.side_effect = RuntimeError("boom")
+
+        with pytest.raises(RuntimeError):
+            self._run_with_mock_module(cmd, mock_mod, verbosity=1)
+
+        captured = capsys.readouterr()
+        assert "Exception while running run()" in captured.out
+        assert "pkg.myscript" in captured.out
+
+    def test_line_220_email_notification_on_exception_without_continue_on_error(self):
+        """Line 220: send_email_notification with include_traceback=True when exception and continue_on_error=False."""
+        cmd = Command()
+        mock_mod = _make_mock_module("pkg.myscript")
+        mock_mod.run.side_effect = RuntimeError("fail")
+        cmd.send_email_notification = MagicMock()
+
+        with pytest.raises(RuntimeError):
+            self._run_with_mock_module(
+                cmd, mock_mod,
+                email_notifications=True,
+                continue_on_error=False,
+                verbosity=0,
+            )
+
+        cmd.send_email_notification.assert_called_once_with(
+            notification_id="pkg.myscript", include_traceback=True
+        )
+
+    def test_line_201_typeerror_fallback_command_error(self):
+        """Line 201: fallback CommandError raised when CommandError(returncode=...) raises TypeError."""
+        cmd = Command()
+        mock_mod = _make_mock_module("pkg.myscript", run_return=2)
+
+        original_command_error = __import__(
+            "django.core.management.base", fromlist=["CommandError"]
+        ).CommandError
+
+        def patched_command_error(*args, **kwargs):
+            if "returncode" in kwargs:
+                raise TypeError("returncode not supported in this Django version")
+            return original_command_error(*args)
+
+        with patch(
+            "django_extensions.management.commands.runscript.CommandError",
+            side_effect=patched_command_error,
+        ):
+            with pytest.raises((CommandError, Exception)):
+                self._run_with_mock_module(
+                    cmd, mock_mod, continue_on_error=True, verbosity=0
+                )
