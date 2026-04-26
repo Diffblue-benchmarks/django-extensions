@@ -417,3 +417,129 @@ class TestCommandHandleSetDirectory:
             cmd, mock_chdir, mock_mod, dir_policy=DirPolicyChoices.ROOT
         )
         mock_chdir.assert_called_once_with(os.path.abspath("/tmp/fake_base_dir"))
+
+
+class TestFindModulesForScriptAppSubdir:
+    """Cover lines 285-288: the inner subdir loop when an app has a matching module."""
+
+    def _fake_import_for_app(self, app_name, script_name, mock_mod):
+        subdir = "scripts"
+        full = "%s.%s.%s" % (app_name, subdir, script_name)
+        parent_pkg = "%s.%s" % (app_name, subdir)
+
+        def fake_import(name, *args, **kwargs):
+            if name in (app_name, parent_pkg):
+                return MagicMock()
+            elif name == full:
+                return mock_mod
+            return _real_import_module(name, *args, **kwargs)
+
+        return fake_import
+
+    def test_module_found_in_app_subdir_is_run(self):
+        """Module found via app subdir lookup (lines 285-288) should be executed."""
+        cmd = Command()
+        mock_mod = MagicMock()
+        mock_mod.__name__ = "myapp.scripts.myscript"
+        mock_mod.run.return_value = None
+
+        mock_app = MagicMock()
+        mock_app.name = "myapp"
+
+        fake_import = self._fake_import_for_app("myapp", "myscript", mock_mod)
+
+        with patch("django.apps.apps.get_app_configs", return_value=[mock_app]):
+            with patch("importlib.import_module", side_effect=fake_import):
+                with patch("os.chdir"):
+                    options = _make_handle_options(
+                        script=["myscript"],
+                        noscripts=False,
+                        infixtures=False,
+                        verbosity=0,
+                    )
+                    cmd.handle(**options)
+
+        mock_mod.run.assert_called_once()
+
+    def test_module_found_in_app_subdir_appended_to_run_list(self):
+        """Module found in app subdir should be collected and run (covering line 288)."""
+        cmd = Command()
+        mock_mod = MagicMock()
+        mock_mod.__name__ = "testapp.scripts.myscript"
+        mock_mod.run.return_value = None
+
+        mock_app = MagicMock()
+        mock_app.name = "testapp"
+
+        fake_import = self._fake_import_for_app("testapp", "myscript", mock_mod)
+
+        with patch("django.apps.apps.get_app_configs", return_value=[mock_app]):
+            with patch("importlib.import_module", side_effect=fake_import):
+                with patch("os.chdir"):
+                    options = _make_handle_options(
+                        script=["myscript"],
+                        noscripts=False,
+                        infixtures=False,
+                        verbosity=0,
+                    )
+                    cmd.handle(**options)
+
+        assert mock_mod.run.call_count == 1
+
+
+class TestFindModulesForScriptSubdirImport:
+    """Cover line 300: the else-branch subdir import when script has no dot."""
+
+    def test_module_found_via_subdir_import_is_run(self):
+        """Module found via subdir import (line 300) should be collected and run."""
+        cmd = Command()
+        mock_mod = MagicMock()
+        mock_mod.__name__ = "scripts.myscript"
+        mock_mod.run.return_value = None
+
+        def fake_import(name, *args, **kwargs):
+            if name == "scripts":
+                return MagicMock()
+            elif name == "scripts.myscript":
+                return mock_mod
+            return _real_import_module(name, *args, **kwargs)
+
+        with patch("django.apps.apps.get_app_configs", return_value=[]):
+            with patch("importlib.import_module", side_effect=fake_import):
+                with patch("os.chdir"):
+                    options = _make_handle_options(
+                        script=["myscript"],
+                        noscripts=False,
+                        infixtures=False,
+                        verbosity=0,
+                    )
+                    cmd.handle(**options)
+
+        mock_mod.run.assert_called_once()
+
+    def test_subdir_import_not_used_when_script_has_dot(self):
+        """When script contains a dot, the else-branch (line 297-300) is not taken."""
+        cmd = Command()
+        mock_mod = MagicMock()
+        mock_mod.__name__ = "pkg.myscript"
+        mock_mod.run.return_value = None
+
+        def fake_import(name, *args, **kwargs):
+            if name == "pkg":
+                return MagicMock()
+            elif name == "pkg.myscript":
+                return mock_mod
+            return _real_import_module(name, *args, **kwargs)
+
+        with patch("django.apps.apps.get_app_configs", return_value=[]):
+            with patch("importlib.import_module", side_effect=fake_import):
+                with patch("os.chdir"):
+                    options = _make_handle_options(
+                        script=["pkg.myscript"],
+                        noscripts=False,
+                        infixtures=False,
+                        verbosity=0,
+                    )
+                    cmd.handle(**options)
+
+        mock_mod.run.assert_called_once()
