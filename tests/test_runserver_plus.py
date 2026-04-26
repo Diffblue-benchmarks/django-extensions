@@ -1,7 +1,7 @@
 import os
 import sys
 from io import StringIO
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, patch, call
 
 import pytest
 from django.core.management import CommandParser
@@ -10,6 +10,7 @@ from django_extensions.management.commands.runserver_plus import (
     Command,
     check_errors,
     get_all_template_files,
+    set_werkzeug_log_color,
 )
 
 
@@ -410,3 +411,137 @@ def test_get_error_handler_system_check_error_strips_ansi(command):
         handler({}, lambda *a: None)
 
     assert "\x1b" not in str(exc_info.value)
+
+
+# ---------------------------------------------------------------------------
+# set_werkzeug_log_color / werk_log
+# ---------------------------------------------------------------------------
+
+
+def _make_fake_self():
+    fake_self = MagicMock()
+    fake_self.address_string.return_value = "127.0.0.1"
+    fake_self.log_date_time_string.return_value = "01/Jan/2000 00:00:00"
+    return fake_self
+
+
+@pytest.fixture(autouse=False)
+def installed_werk_log():
+    """Install werk_log with a mock style and _log, yield (werk_log, mock_style, mock_log)."""
+    mock_style = MagicMock()
+    mock_log = MagicMock()
+    with patch(
+        "django_extensions.management.commands.runserver_plus.color_style",
+        return_value=mock_style,
+    ), patch(
+        "django_extensions.management.commands.runserver_plus._log",
+        mock_log,
+    ):
+        set_werkzeug_log_color()
+        from werkzeug.serving import WSGIRequestHandler as _WSGIRequestHandler
+        yield _WSGIRequestHandler.log, mock_style, mock_log
+
+
+def test_werk_log_2xx_uses_http_success(installed_werk_log):
+    werk_log, mock_style, mock_log = installed_werk_log
+    mock_style.HTTP_SUCCESS.side_effect = lambda m: "2XX:" + m
+
+    fake_self = _make_fake_self()
+    werk_log(fake_self, "info", '"%s" %s %s', "GET /", "200", "512")
+
+    mock_style.HTTP_SUCCESS.assert_called_once()
+    mock_log.assert_called_once()
+
+
+def test_werk_log_1xx_uses_http_info(installed_werk_log):
+    werk_log, mock_style, mock_log = installed_werk_log
+    mock_style.HTTP_INFO.side_effect = lambda m: "1XX:" + m
+
+    fake_self = _make_fake_self()
+    werk_log(fake_self, "info", '"%s" %s %s', "GET /", "100", "0")
+
+    mock_style.HTTP_INFO.assert_called_once()
+    mock_log.assert_called_once()
+
+
+def test_werk_log_304_uses_http_not_modified(installed_werk_log):
+    werk_log, mock_style, mock_log = installed_werk_log
+    mock_style.HTTP_NOT_MODIFIED.side_effect = lambda m: "304:" + m
+
+    fake_self = _make_fake_self()
+    werk_log(fake_self, "info", '"%s" %s %s', "GET /", "304", "0")
+
+    mock_style.HTTP_NOT_MODIFIED.assert_called_once()
+    mock_log.assert_called_once()
+
+
+def test_werk_log_3xx_uses_http_redirect(installed_werk_log):
+    werk_log, mock_style, mock_log = installed_werk_log
+    mock_style.HTTP_REDIRECT.side_effect = lambda m: "3XX:" + m
+
+    fake_self = _make_fake_self()
+    werk_log(fake_self, "info", '"%s" %s %s', "GET /", "301", "0")
+
+    mock_style.HTTP_REDIRECT.assert_called_once()
+    mock_log.assert_called_once()
+
+
+def test_werk_log_404_uses_http_not_found(installed_werk_log):
+    werk_log, mock_style, mock_log = installed_werk_log
+    mock_style.HTTP_NOT_FOUND.side_effect = lambda m: "404:" + m
+
+    fake_self = _make_fake_self()
+    werk_log(fake_self, "info", '"%s" %s %s', "GET /", "404", "0")
+
+    mock_style.HTTP_NOT_FOUND.assert_called_once()
+    mock_log.assert_called_once()
+
+
+def test_werk_log_4xx_uses_http_bad_request(installed_werk_log):
+    werk_log, mock_style, mock_log = installed_werk_log
+    mock_style.HTTP_BAD_REQUEST.side_effect = lambda m: "4XX:" + m
+
+    fake_self = _make_fake_self()
+    werk_log(fake_self, "info", '"%s" %s %s', "GET /", "400", "0")
+
+    mock_style.HTTP_BAD_REQUEST.assert_called_once()
+    mock_log.assert_called_once()
+
+
+def test_werk_log_5xx_uses_http_server_error(installed_werk_log):
+    werk_log, mock_style, mock_log = installed_werk_log
+    mock_style.HTTP_SERVER_ERROR.side_effect = lambda m: "5XX:" + m
+
+    fake_self = _make_fake_self()
+    werk_log(fake_self, "info", '"%s" %s %s', "GET /", "500", "0")
+
+    mock_style.HTTP_SERVER_ERROR.assert_called_once()
+    mock_log.assert_called_once()
+
+
+def test_werk_log_exception_falls_back_to_orig_log():
+    orig_log = MagicMock()
+    mock_style = MagicMock()
+    mock_log = MagicMock()
+
+    with patch(
+        "django_extensions.management.commands.runserver_plus.color_style",
+        return_value=mock_style,
+    ), patch(
+        "django_extensions.management.commands.runserver_plus._log",
+        mock_log,
+    ), patch(
+        "django_extensions.management.commands.runserver_plus._WSGIRequestHandler.log",
+        orig_log,
+    ):
+        set_werkzeug_log_color()
+        from werkzeug.serving import WSGIRequestHandler as _WSGIRequestHandler
+        werk_log = _WSGIRequestHandler.log
+
+        # address_string raises so the try block fails, triggering fallback
+        fake_self = _make_fake_self()
+        fake_self.address_string.side_effect = Exception("address error")
+        werk_log(fake_self, "info", "plain message")
+
+    orig_log.assert_called_once()
+    mock_log.assert_not_called()
