@@ -473,6 +473,41 @@ class TestCommandGetBpython:
             result = cmd.get_bpython({})
         assert callable(result) or isinstance(result, str)
 
+    def test_run_bpython_calls_embed_with_imported_objects(self):
+        # Covers lines 478-482: the body of run_bpython when bpython is available
+        cmd = Command()
+        mock_embed = MagicMock()
+        imported_objects = {"MyModel": object()}
+
+        mock_bpython_mod = types.ModuleType("bpython")
+        mock_bpython_mod.embed = mock_embed
+
+        with patch.dict("sys.modules", {"bpython": mock_bpython_mod}):
+            with patch("django_extensions.management.commands.shell_plus.import_objects", return_value=imported_objects):
+                run_fn = cmd.get_bpython({})
+                assert callable(run_fn)
+                run_fn()
+
+        mock_embed.assert_called_once_with(imported_objects)
+
+    def test_run_bpython_passes_extra_args(self):
+        # Covers lines 480-481: the if self.extra_args branch
+        cmd = Command()
+        cmd.extra_args = ["--arg1", "--arg2"]
+        mock_embed = MagicMock()
+        imported_objects = {"MyModel": object()}
+
+        mock_bpython_mod = types.ModuleType("bpython")
+        mock_bpython_mod.embed = mock_embed
+
+        with patch.dict("sys.modules", {"bpython": mock_bpython_mod}):
+            with patch("django_extensions.management.commands.shell_plus.import_objects", return_value=imported_objects):
+                run_fn = cmd.get_bpython({})
+                assert callable(run_fn)
+                run_fn()
+
+        mock_embed.assert_called_once_with(imported_objects, args=["--arg1", "--arg2"])
+
 
 # ---------------------------------------------------------------------------
 # Command.get_ipython (ImportError path)
