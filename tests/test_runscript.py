@@ -1,0 +1,419 @@
+import os
+import pytest
+import importlib
+from argparse import ArgumentTypeError
+from unittest.mock import patch, MagicMock
+
+from django.conf import settings
+from django.core.management import CommandError
+from django.test import override_settings
+
+from django_extensions.management.commands.runscript import (
+    check_is_directory,
+    BadCustomDirectoryException,
+    Command,
+    DirPolicyChoices,
+)
+
+_real_import_module = importlib.import_module
+
+
+class TestCheckIsDirectory:
+    def test_raises_for_none(self):
+        with pytest.raises(ArgumentTypeError):
+            check_is_directory(None)
+
+    def test_raises_for_nonexistent_path(self):
+        with pytest.raises(ArgumentTypeError):
+            check_is_directory("/nonexistent/path/that/does/not/exist/__xyz__")
+
+    def test_raises_for_file_path(self, tmp_path):
+        f = tmp_path / "afile.txt"
+        f.write_text("data")
+        with pytest.raises(ArgumentTypeError):
+            check_is_directory(str(f))
+
+    def test_returns_valid_directory(self, tmp_path):
+        result = check_is_directory(str(tmp_path))
+        assert result == str(tmp_path)
+
+    def test_error_message_contains_value(self, tmp_path):
+        fake = str(tmp_path / "nonexistent")
+        with pytest.raises(ArgumentTypeError, match="is not a directory"):
+            check_is_directory(fake)
+
+
+class TestBadCustomDirectoryException:
+    def test_init_stores_message(self):
+        exc = BadCustomDirectoryException("Something failed. ")
+        assert "Something failed." in exc.message
+        assert "RUNSCRIPT_CHDIR" in exc.message
+
+    def test_init_mentions_dir_policy(self):
+        exc = BadCustomDirectoryException("X. ")
+        assert "dir-policy" in exc.message or "--dir" in exc.message
+
+    def test_str_returns_message(self):
+        exc = BadCustomDirectoryException("Error. ")
+        assert str(exc) == exc.message
+
+    def test_is_exception(self):
+        exc = BadCustomDirectoryException("msg. ")
+        assert isinstance(exc, Exception)
+
+
+class TestCommandInit:
+    def test_init_sets_current_directory(self):
+        cmd = Command()
+        assert cmd.current_directory == os.getcwd()
+
+    def test_init_sets_last_exit_code_zero(self):
+        cmd = Command()
+        assert cmd.last_exit_code == 0
+
+
+class TestCommandAddArguments:
+    def _parse(self, cmd, extra_args=None):
+        parser = cmd.create_parser("manage.py", "runscript")
+        args = extra_args or []
+        return vars(parser.parse_args(args))
+
+    def test_script_argument(self):
+        cmd = Command()
+        options = self._parse(cmd, ["myscript"])
+        assert options["script"] == ["myscript"]
+
+    def test_multiple_scripts(self):
+        cmd = Command()
+        options = self._parse(cmd, ["script1", "script2"])
+        assert options["script"] == ["script1", "script2"]
+
+    def test_fixtures_default_false(self):
+        cmd = Command()
+        options = self._parse(cmd, ["myscript"])
+        assert options["infixtures"] is False
+
+    def test_fixtures_flag(self):
+        cmd = Command()
+        options = self._parse(cmd, ["myscript", "--fixtures"])
+        assert options["infixtures"] is True
+
+    def test_noscripts_default_false(self):
+        cmd = Command()
+        options = self._parse(cmd, ["myscript"])
+        assert options["noscripts"] is False
+
+    def test_noscripts_flag(self):
+        cmd = Command()
+        options = self._parse(cmd, ["myscript", "--noscripts"])
+        assert options["noscripts"] is True
+
+    def test_silent_default_false(self):
+        cmd = Command()
+        options = self._parse(cmd, ["myscript"])
+        assert options["silent"] is False
+
+    def test_silent_flag(self):
+        cmd = Command()
+        options = self._parse(cmd, ["myscript", "--silent"])
+        assert options["silent"] is True
+
+    def test_continue_on_error_default_false(self):
+        cmd = Command()
+        options = self._parse(cmd, ["myscript"])
+        assert options["continue_on_error"] is False
+
+    def test_continue_on_error_flag(self):
+        cmd = Command()
+        options = self._parse(cmd, ["myscript", "--continue-on-error"])
+        assert options["continue_on_error"] is True
+
+    def test_no_traceback_default_false(self):
+        cmd = Command()
+        options = self._parse(cmd, ["myscript"])
+        assert options["no_traceback"] is False
+
+    def test_no_traceback_flag(self):
+        cmd = Command()
+        options = self._parse(cmd, ["myscript", "--no-traceback"])
+        assert options["no_traceback"] is True
+
+    def test_script_args_default_none(self):
+        cmd = Command()
+        options = self._parse(cmd, ["myscript"])
+        assert options["script_args"] is None
+
+    def test_script_args_values(self):
+        cmd = Command()
+        options = self._parse(cmd, ["myscript", "--script-args", "a", "b"])
+        assert options["script_args"] == ["a", "b"]
+
+    def test_dir_policy_default_none(self):
+        cmd = Command()
+        options = self._parse(cmd, ["myscript"])
+        assert options["dir_policy"] is None
+
+    def test_dir_policy_none_choice(self):
+        cmd = Command()
+        options = self._parse(cmd, ["myscript", "--dir-policy", "none"])
+        assert options["dir_policy"] == DirPolicyChoices.NONE
+
+    def test_dir_policy_each_choice(self):
+        cmd = Command()
+        options = self._parse(cmd, ["myscript", "--dir-policy", "each"])
+        assert options["dir_policy"] == DirPolicyChoices.EACH
+
+    def test_dir_policy_root_choice(self):
+        cmd = Command()
+        options = self._parse(cmd, ["myscript", "--dir-policy", "root"])
+        assert options["dir_policy"] == DirPolicyChoices.ROOT
+
+
+def _make_handle_options(**kwargs):
+    defaults = {
+        "script": ["myscript"],
+        "infixtures": False,
+        "noscripts": False,
+        "silent": False,
+        "continue_on_error": False,
+        "no_traceback": False,
+        "traceback": False,
+        "script_args": None,
+        "dir_policy": None,
+        "chdir": None,
+        "verbosity": 1,
+        "email_notifications": False,
+    }
+    defaults.update(kwargs)
+    return defaults
+
+
+def _make_mock_module(name="scripts.myscript", run_return=None):
+    mock_mod = MagicMock()
+    mock_mod.__name__ = name
+    mock_mod.run.return_value = run_return
+    return mock_mod
+
+
+def _make_fake_import(parent, mod_name, mock_mod):
+    """Build a fake importlib.import_module that serves parent and mod_name, falls back to real import."""
+    def fake_import(name, *args, **kwargs):
+        if name == parent:
+            return MagicMock()
+        elif name == mod_name:
+            return mock_mod
+        return _real_import_module(name, *args, **kwargs)
+    return fake_import
+
+
+class TestCommandHandleNoSubdirs:
+    def test_no_subdirs_when_noscripts_and_no_fixtures(self, capsys):
+        cmd = Command()
+        options = _make_handle_options(noscripts=True, infixtures=False)
+        cmd.handle(**options)
+        captured = capsys.readouterr()
+        assert "No subdirs" in captured.out
+
+    def test_no_subdirs_returns_early(self):
+        cmd = Command()
+        options = _make_handle_options(noscripts=True, infixtures=False)
+        result = cmd.handle(**options)
+        assert result is None
+
+
+class TestCommandHandleScriptNotFound:
+    def test_script_not_found_prints_error(self, capsys):
+        cmd = Command()
+        with patch("django.apps.apps.get_app_configs", return_value=[]):
+            options = _make_handle_options(
+                script=["no_such_script_xyz"], verbosity=1
+            )
+            with pytest.raises(CommandError):
+                cmd.handle(**options)
+        captured = capsys.readouterr()
+        assert "No (valid) module" in captured.out
+
+    def test_script_not_found_sets_exit_code(self):
+        cmd = Command()
+        with patch("django.apps.apps.get_app_configs", return_value=[]):
+            options = _make_handle_options(script=["no_such_script_xyz"], verbosity=0)
+            with pytest.raises(CommandError):
+                cmd.handle(**options)
+        assert cmd.last_exit_code == 1
+
+    def test_script_not_found_silent_no_output(self, capsys):
+        cmd = Command()
+        cmd.running_tests = True
+        with patch("django.apps.apps.get_app_configs", return_value=[]):
+            options = _make_handle_options(
+                script=["no_such_script_xyz"], silent=True, verbosity=1
+            )
+            cmd.handle(**options)
+        captured = capsys.readouterr()
+        assert "No (valid) module" not in captured.out
+
+    def test_script_not_found_low_verbosity_hint(self, capsys):
+        cmd = Command()
+        with patch("django.apps.apps.get_app_configs", return_value=[]):
+            options = _make_handle_options(
+                script=["no_such_script_xyz"], verbosity=0
+            )
+            with pytest.raises(CommandError):
+                cmd.handle(**options)
+        captured = capsys.readouterr()
+        assert "verbosity" in captured.out or "-v" in captured.out
+
+    def test_script_not_found_raises_command_error(self):
+        cmd = Command()
+        with patch("django.apps.apps.get_app_configs", return_value=[]):
+            options = _make_handle_options(
+                script=["no_such_script_xyz"],
+                verbosity=0,
+            )
+            with pytest.raises(CommandError):
+                cmd.handle(**options)
+
+
+class TestCommandHandleRunScript:
+    def _run_with_mock_module(self, cmd, mock_mod, **handle_kwargs):
+        """Helper: run handle with a mocked importlib so mock_mod is found."""
+        mod_name = mock_mod.__name__
+        parent, _ = mod_name.rsplit(".", 1)
+        fake_import = _make_fake_import(parent, mod_name, mock_mod)
+
+        with patch("django.apps.apps.get_app_configs", return_value=[]):
+            with patch("importlib.import_module", side_effect=fake_import):
+                with patch("os.chdir"):
+                    options = _make_handle_options(
+                        script=[mod_name],
+                        noscripts=True,
+                        infixtures=True,
+                        **handle_kwargs,
+                    )
+                    cmd.handle(**options)
+
+    def test_run_is_called_on_found_module(self):
+        cmd = Command()
+        mock_mod = _make_mock_module("pkg.myscript")
+        self._run_with_mock_module(cmd, mock_mod, verbosity=0)
+        mock_mod.run.assert_called_once()
+
+    def test_script_args_passed_to_run(self):
+        cmd = Command()
+        mock_mod = _make_mock_module("pkg.myscript")
+        self._run_with_mock_module(
+            cmd, mock_mod, script_args=["arg1", "arg2"], verbosity=0
+        )
+        mock_mod.run.assert_called_once_with("arg1", "arg2")
+
+    def test_run_returns_zero_exit_code(self):
+        cmd = Command()
+        mock_mod = _make_mock_module("pkg.myscript", run_return=None)
+        self._run_with_mock_module(cmd, mock_mod, verbosity=0)
+        assert cmd.last_exit_code == 0
+
+    def test_run_returns_nonzero_exit_code(self):
+        cmd = Command()
+        mock_mod = _make_mock_module("pkg.myscript", run_return=2)
+        with pytest.raises(CommandError):
+            self._run_with_mock_module(cmd, mock_mod, continue_on_error=True, verbosity=0)
+        assert cmd.last_exit_code == 2
+
+    def test_run_returns_boolean_true_treated_as_failure(self):
+        cmd = Command()
+        mock_mod = _make_mock_module("pkg.myscript", run_return=True)
+        with pytest.raises(CommandError):
+            self._run_with_mock_module(cmd, mock_mod, continue_on_error=True, verbosity=0)
+        assert cmd.last_exit_code == 1
+
+    def test_run_returns_boolean_false_treated_as_success(self):
+        cmd = Command()
+        mock_mod = _make_mock_module("pkg.myscript", run_return=False)
+        self._run_with_mock_module(cmd, mock_mod, verbosity=0)
+        assert cmd.last_exit_code == 0
+
+    def test_run_exception_reraises_without_continue_on_error(self):
+        cmd = Command()
+        mock_mod = _make_mock_module("pkg.myscript")
+        mock_mod.run.side_effect = RuntimeError("oops")
+        with pytest.raises(RuntimeError):
+            self._run_with_mock_module(cmd, mock_mod, verbosity=0)
+
+    def test_run_exception_with_continue_on_error_raises_command_error(self):
+        cmd = Command()
+        mock_mod = _make_mock_module("pkg.myscript")
+        mock_mod.run.side_effect = RuntimeError("oops")
+        with pytest.raises(CommandError):
+            self._run_with_mock_module(cmd, mock_mod, continue_on_error=True, verbosity=0)
+        assert cmd.last_exit_code == 1
+
+    def test_run_exception_silent_does_not_raise(self):
+        cmd = Command()
+        cmd.running_tests = True
+        mock_mod = _make_mock_module("pkg.myscript")
+        mock_mod.run.side_effect = RuntimeError("oops")
+        self._run_with_mock_module(cmd, mock_mod, silent=True, verbosity=0)
+        assert cmd.last_exit_code == 1
+
+    def test_run_exception_no_traceback_raises_command_error(self):
+        cmd = Command()
+        mock_mod = _make_mock_module("pkg.myscript")
+        mock_mod.run.side_effect = RuntimeError("oops")
+        with pytest.raises((RuntimeError, CommandError)):
+            self._run_with_mock_module(
+                cmd, mock_mod, no_traceback=True, verbosity=0
+            )
+
+    def test_verbosity_prints_running_script(self, capsys):
+        cmd = Command()
+        mock_mod = _make_mock_module("pkg.myscript")
+        self._run_with_mock_module(cmd, mock_mod, verbosity=2)
+        captured = capsys.readouterr()
+        assert "pkg.myscript" in captured.out
+
+
+class TestCommandHandleSetDirectory:
+    def _run_with_chdir_mock(self, cmd, mock_chdir, mock_mod, **handle_kwargs):
+        mod_name = mock_mod.__name__
+        parent, _ = mod_name.rsplit(".", 1)
+        fake_import = _make_fake_import(parent, mod_name, mock_mod)
+
+        with patch("django.apps.apps.get_app_configs", return_value=[]):
+            with patch("importlib.import_module", side_effect=fake_import):
+                with patch("os.chdir", mock_chdir):
+                    options = _make_handle_options(
+                        script=[mod_name],
+                        noscripts=True,
+                        infixtures=True,
+                        verbosity=0,
+                        **handle_kwargs,
+                    )
+                    cmd.handle(**options)
+
+    def test_set_directory_with_chdir_option(self, tmp_path):
+        cmd = Command()
+        mock_chdir = MagicMock()
+        mock_mod = _make_mock_module("pkg.myscript")
+        self._run_with_chdir_mock(
+            cmd, mock_chdir, mock_mod, chdir=str(tmp_path)
+        )
+        mock_chdir.assert_called()
+
+    def test_set_directory_with_dir_policy_none_uses_cwd(self):
+        cmd = Command()
+        mock_chdir = MagicMock()
+        mock_mod = _make_mock_module("pkg.myscript")
+        self._run_with_chdir_mock(
+            cmd, mock_chdir, mock_mod, dir_policy=DirPolicyChoices.NONE
+        )
+        mock_chdir.assert_called_once_with(os.path.abspath(cmd.current_directory))
+
+    @override_settings(BASE_DIR="/tmp/fake_base_dir")
+    def test_set_directory_with_dir_policy_root(self, tmp_path):
+        cmd = Command()
+        mock_chdir = MagicMock()
+        mock_mod = _make_mock_module("pkg.myscript")
+        self._run_with_chdir_mock(
+            cmd, mock_chdir, mock_mod, dir_policy=DirPolicyChoices.ROOT
+        )
+        mock_chdir.assert_called_once_with(os.path.abspath("/tmp/fake_base_dir"))
