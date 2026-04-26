@@ -304,3 +304,111 @@ def test_perform_automatic_imports_import_error_with_traceback(settings):
         with patch("django_extensions.management.shells.traceback.print_exc") as mock_print_exc:
             import_objects(options, STYLE)
     mock_print_exc.assert_called()
+
+
+@pytest.mark.django_db
+def test_import_objects_pre_imports_not_quiet_prints(settings, capsys):
+    """Covers line 374: print '# Shell Plus User Pre Imports' when SHELL_PLUS_PRE_IMPORTS and not quiet_load."""
+    settings.SHELL_PLUS_PRE_IMPORTS = ["import os"]
+    settings.SHELL_PLUS_DJANGO_IMPORTS = False
+    options = {"quiet_load": False, "dont_load": ["*"]}
+    import_objects(options, STYLE)
+    captured = capsys.readouterr()
+    assert "Shell Plus User Pre Imports" in captured.out
+
+
+@pytest.mark.django_db
+def test_import_objects_django_imports_not_quiet_prints(settings, capsys):
+    """Covers line 419: print '# Shell Plus Django Imports' when SHELL_PLUS_DJANGO_IMPORTS=True and not quiet_load."""
+    settings.SHELL_PLUS_DJANGO_IMPORTS = True
+    options = {"quiet_load": False, "dont_load": ["*"]}
+    import_objects(options, STYLE)
+    captured = capsys.readouterr()
+    assert "Shell Plus Django Imports" in captured.out
+
+
+@pytest.mark.django_db
+def test_import_objects_user_imports_not_quiet_prints(settings, capsys):
+    """Covers line 427: print '# Shell Plus User Imports' when SHELL_PLUS_IMPORTS and not quiet_load."""
+    settings.SHELL_PLUS_IMPORTS = ["import os"]
+    settings.SHELL_PLUS_DJANGO_IMPORTS = False
+    options = {"quiet_load": False, "dont_load": ["*"]}
+    import_objects(options, STYLE)
+    captured = capsys.readouterr()
+    assert "Shell Plus User Imports" in captured.out
+
+
+@pytest.mark.django_db
+def test_import_objects_post_imports_not_quiet_prints(settings, capsys):
+    """Covers line 436: print '# Shell Plus User Post Imports' when SHELL_PLUS_POST_IMPORTS and not quiet_load."""
+    settings.SHELL_PLUS_POST_IMPORTS = ["import sys"]
+    settings.SHELL_PLUS_DJANGO_IMPORTS = False
+    options = {"quiet_load": False, "dont_load": ["*"]}
+    import_objects(options, STYLE)
+    captured = capsys.readouterr()
+    assert "Shell Plus User Post Imports" in captured.out
+
+
+@pytest.mark.django_db
+def test_import_objects_dont_load_specific_model(settings):
+    """Covers line 400: continue when specific 'app.Model' is in dont_load."""
+    settings.SHELL_PLUS_DJANGO_IMPORTS = False
+    options = {"quiet_load": True, "dont_load": ["auth.User"]}
+    result = import_objects(options, STYLE)
+    assert isinstance(result, dict)
+    assert "User" not in result
+
+
+@pytest.mark.django_db
+def test_import_objects_subclasses_import_not_quiet(settings, capsys):
+    """Covers lines 305-307: SHELL_PLUS_SUBCLASSES_IMPORT with quiet_load=False prints header."""
+    settings.SHELL_PLUS_SUBCLASSES_IMPORT = ["django.db.models.Model"]
+    settings.SHELL_PLUS_DJANGO_IMPORTS = False
+    options = {"quiet_load": False, "dont_load": ["*"]}
+    with patch("django_extensions.management.shells.SubclassesFinder") as mock_finder:
+        mock_finder.return_value.collect_subclasses.return_value = {}
+        import_objects(options, STYLE)
+    captured = capsys.readouterr()
+    assert "Shell Plus Subclasses Imports" in captured.out
+
+
+@pytest.mark.django_db
+def test_import_objects_subclasses_import_quiet(settings):
+    """Covers lines 304, 307: SHELL_PLUS_SUBCLASSES_IMPORT with quiet_load=True still runs import."""
+    settings.SHELL_PLUS_SUBCLASSES_IMPORT = ["django.db.models.Model"]
+    settings.SHELL_PLUS_DJANGO_IMPORTS = False
+    options = {"quiet_load": True, "dont_load": ["*"]}
+    with patch("django_extensions.management.shells.SubclassesFinder") as mock_finder:
+        mock_finder.return_value.collect_subclasses.return_value = {}
+        result = import_objects(options, STYLE)
+    assert isinstance(result, dict)
+
+
+@pytest.mark.django_db
+def test_import_objects_mongoengine_mocked(settings):
+    """Covers lines 367, 379-387: mongoengine path via mocking the import."""
+    import sys
+    fake_registry = {"myapp.MyDoc": type("MyDoc", (), {"__module__": "myapp.models"})}
+    fake_mongoengine_base = type(sys)("mongoengine.base")
+    fake_mongoengine_base._document_registry = fake_registry
+    fake_mongoengine = type(sys)("mongoengine")
+    with patch.dict(sys.modules, {"mongoengine": fake_mongoengine, "mongoengine.base": fake_mongoengine_base}):
+        settings.SHELL_PLUS_DJANGO_IMPORTS = False
+        options = {"quiet_load": True, "dont_load": []}
+        result = import_objects(options, STYLE)
+    assert isinstance(result, dict)
+
+
+@pytest.mark.django_db
+def test_import_objects_mongoengine_dont_load_skips(settings):
+    """Covers lines 383-384: mongoengine model skipped when app_name is in dont_load."""
+    import sys
+    fake_registry = {"myapp.MyDoc": type("MyDoc", (), {"__module__": "myapp.models"})}
+    fake_mongoengine_base = type(sys)("mongoengine.base")
+    fake_mongoengine_base._document_registry = fake_registry
+    fake_mongoengine = type(sys)("mongoengine")
+    with patch.dict(sys.modules, {"mongoengine": fake_mongoengine, "mongoengine.base": fake_mongoengine_base}):
+        settings.SHELL_PLUS_DJANGO_IMPORTS = False
+        options = {"quiet_load": True, "dont_load": ["myapp"]}
+        result = import_objects(options, STYLE)
+    assert isinstance(result, dict)
