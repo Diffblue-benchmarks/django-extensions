@@ -2817,3 +2817,98 @@ class TestSQLDiffBaseFindIndexMissingInDb:
         assert len(diffs) == 1
         assert diffs[0][0] == "index-missing-in-db"
         assert diffs[0][1][2] == "missing_idx"
+
+
+# ---- Tests for SQLDiff.find_unique_missing_in_db (base class, uncovered branches) ----
+
+@pytest.mark.django_db
+class TestSQLDiffBaseFindUniqueMissingInDbUncovered:
+    """Tests targeting uncovered lines 509, 515, 524, 532, 551 in SQLDiff.find_unique_missing_in_db."""
+
+    def _make_diff(self):
+        diff = _make_generic_diff()
+        return diff
+
+    def _make_unique_field(self, attname, db_type_result="varchar(100)"):
+        field = MagicMock()
+        field.attname = attname
+        field.db_column = None
+        field.unique = True
+        field.db_type = MagicMock(return_value=db_type_result)
+        return field
+
+    def _make_meta(self):
+        meta = MagicMock()
+        meta.proxy = False
+        meta.managed = True
+        meta.local_fields = []
+        meta.indexes = []
+        meta.index_together = []
+        meta.unique_together = []
+        meta.constraints = []
+        return meta
+
+    def test_db_field_unique_via_constraints_and_in_indexes_skips_difference(self):
+        """Lines 509 + 515: unique found via table_constraints and attname in table_indexes => continue."""
+        diff = self._make_diff()
+        field = self._make_unique_field("username")
+        meta = self._make_meta()
+        # attname is in table_indexes but not marked unique there
+        table_indexes = {"username": {"unique": False}}
+        # table_constraints has a matching unique constraint => db_field_unique becomes True via any()
+        table_constraints = {
+            "uq_username": {"unique": True, "columns": ["username"], "index": False}
+        }
+        with patch("django_extensions.management.commands.sqldiff.all_local_fields", return_value=[field]):
+            with patch.object(diff, "get_unique_together", return_value=[]):
+                diff.find_unique_missing_in_db(meta, table_indexes, table_constraints, "test_table")
+        # attname in table_indexes and db_field_unique => continue, no difference added
+        assert diff.differences[0][2] == []
+
+    def test_varchar_unique_field_missing_adds_varchar_pattern_ops(self):
+        """Line 524: varchar field missing in db adds index-missing-in-db with varchar_pattern_ops."""
+        diff = self._make_diff()
+        field = self._make_unique_field("username", db_type_result="varchar(150)")
+        meta = self._make_meta()
+        with patch("django_extensions.management.commands.sqldiff.all_local_fields", return_value=[field]):
+            with patch.object(diff, "get_unique_together", return_value=[]):
+                diff.find_unique_missing_in_db(meta, {}, {}, "test_table")
+        diffs = diff.differences[0][2]
+        unique_diffs = [d for d in diffs if d[0] == "unique-missing-in-db"]
+        index_diffs = [d for d in diffs if d[0] == "index-missing-in-db"]
+        assert len(unique_diffs) == 1
+        varchar_index_diffs = [d for d in index_diffs if " varchar_pattern_ops" in str(d[1])]
+        assert len(varchar_index_diffs) == 1
+
+    def test_text_unique_field_missing_adds_text_pattern_ops(self):
+        """Line 532: text field missing in db adds index-missing-in-db with text_pattern_ops."""
+        diff = self._make_diff()
+        field = self._make_unique_field("bio", db_type_result="text")
+        meta = self._make_meta()
+        with patch("django_extensions.management.commands.sqldiff.all_local_fields", return_value=[field]):
+            with patch.object(diff, "get_unique_together", return_value=[]):
+                diff.find_unique_missing_in_db(meta, {}, {}, "test_table")
+        diffs = diff.differences[0][2]
+        unique_diffs = [d for d in diffs if d[0] == "unique-missing-in-db"]
+        index_diffs = [d for d in diffs if d[0] == "index-missing-in-db"]
+        assert len(unique_diffs) == 1
+        text_index_diffs = [d for d in index_diffs if " text_pattern_ops" in str(d[1])]
+        assert len(text_index_diffs) == 1
+
+    def test_unique_together_already_in_db_constraints_skips_difference(self):
+        """Line 551: unique_columns in db_unique_columns => continue, no difference added."""
+        diff = self._make_diff()
+        meta = self._make_meta()
+        table_constraints = {
+            "uq_app_model": {
+                "unique": True,
+                "columns": ["app_label", "model"],
+                "index": False,
+            }
+        }
+        unique_together_tuple = ("app_label", "model")
+        with patch("django_extensions.management.commands.sqldiff.all_local_fields", return_value=[]):
+            with patch.object(diff, "get_unique_together", return_value=[unique_together_tuple]):
+                diff.find_unique_missing_in_db(meta, {}, table_constraints, "test_table")
+        # unique_together combo is present in db_unique_columns => no difference added
+        assert diff.differences[0][2] == []
