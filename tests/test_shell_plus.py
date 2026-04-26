@@ -544,6 +544,22 @@ class TestCommandGetPtipython:
             result = cmd.get_ptipython({})
         assert isinstance(result, str)
 
+    def test_get_ptipython_prompt_toolkit_repl_succeeds_ipython_fails_returns_traceback(self):
+        cmd = Command()
+        mock_contrib_repl = MagicMock()
+        mock_contrib_repl.run_config = MagicMock()
+        with patch.dict("sys.modules", {
+            "ptpython": None,
+            "ptpython.repl": None,
+            "ptpython.ipython": None,
+            "prompt_toolkit": MagicMock(),
+            "prompt_toolkit.contrib": MagicMock(),
+            "prompt_toolkit.contrib.repl": mock_contrib_repl,
+            "prompt_toolkit.contrib.ipython": None,
+        }):
+            result = cmd.get_ptipython({})
+        assert isinstance(result, str)
+
     def test_run_ptipython_calls_embed(self):
         cmd = Command()
         mock_embed = MagicMock()
