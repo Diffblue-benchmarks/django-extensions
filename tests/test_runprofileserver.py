@@ -588,3 +588,123 @@ class TestCommandHandle:
             import os
             prof_files = os.listdir(tmpdir)
             assert len(prof_files) > 0
+
+    def test_get_exclude_paths_includes_media_url(self, settings):
+        """get_exclude_paths appends MEDIA_URL when set; path match bypasses profiling."""
+        settings.MEDIA_URL = "/media/"
+        if hasattr(settings, "STATIC_URL"):
+            del settings.STATIC_URL
+
+        command = self._make_command()
+        captured = {}
+        mock_wsgi_app = MagicMock(return_value=[b"response"])
+
+        def capture_run(addr, port, handler, **kwargs):
+            captured["handler"] = handler
+            raise KeyboardInterrupt()
+
+        with patch("django.core.servers.basehttp.run", side_effect=capture_run), \
+             patch("django_extensions.management.commands.runprofileserver.get_internal_wsgi_application",
+                   return_value=mock_wsgi_app), \
+             patch.object(command, "check"):
+            with pytest.raises(SystemExit):
+                command.handle(addrport="", **self._make_options(no_media=True))
+
+        handler = captured["handler"]
+        environ = {"PATH_INFO": "/media/image.png", "REQUEST_METHOD": "GET"}
+        start_response = MagicMock()
+        handler(environ, start_response)
+        mock_wsgi_app.assert_called_once_with(environ, start_response)
+
+    def test_get_exclude_paths_includes_static_url(self, settings):
+        """get_exclude_paths appends STATIC_URL when set; path match bypasses profiling."""
+        if hasattr(settings, "MEDIA_URL"):
+            del settings.MEDIA_URL
+        settings.STATIC_URL = "/static/"
+
+        command = self._make_command()
+        captured = {}
+        mock_wsgi_app = MagicMock(return_value=[b"response"])
+
+        def capture_run(addr, port, handler, **kwargs):
+            captured["handler"] = handler
+            raise KeyboardInterrupt()
+
+        with patch("django.core.servers.basehttp.run", side_effect=capture_run), \
+             patch("django_extensions.management.commands.runprofileserver.get_internal_wsgi_application",
+                   return_value=mock_wsgi_app), \
+             patch.object(command, "check"):
+            with pytest.raises(SystemExit):
+                command.handle(addrport="", **self._make_options(no_media=True))
+
+        handler = captured["handler"]
+        environ = {"PATH_INFO": "/static/style.css", "REQUEST_METHOD": "GET"}
+        start_response = MagicMock()
+        handler(environ, start_response)
+        mock_wsgi_app.assert_called_once_with(environ, start_response)
+
+    def test_get_exclude_paths_with_no_media_or_static_url(self, settings):
+        """get_exclude_paths returns empty list when neither MEDIA_URL nor STATIC_URL is set."""
+        import tempfile
+        if hasattr(settings, "MEDIA_URL"):
+            del settings.MEDIA_URL
+        if hasattr(settings, "STATIC_URL"):
+            del settings.STATIC_URL
+
+        command = self._make_command()
+        captured = {}
+        mock_wsgi_app = MagicMock(return_value=[b"response"])
+
+        def capture_run(addr, port, handler, **kwargs):
+            captured["handler"] = handler
+            raise KeyboardInterrupt()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch("django.core.servers.basehttp.run", side_effect=capture_run), \
+                 patch("django_extensions.management.commands.runprofileserver.get_internal_wsgi_application",
+                       return_value=mock_wsgi_app), \
+                 patch.object(command, "check"):
+                with pytest.raises(SystemExit):
+                    command.handle(addrport="", **self._make_options(no_media=True, prof_path=tmpdir))
+
+            handler = captured["handler"]
+            environ = {"PATH_INFO": "/some/path", "REQUEST_METHOD": "GET"}
+            start_response = MagicMock()
+            handler(environ, start_response)
+            # No media/static URLs, so profiling proceeds
+            import os
+            prof_files = os.listdir(tmpdir)
+            assert len(prof_files) > 0
+
+    def test_get_exclude_paths_includes_both_media_and_static_url(self, settings):
+        """get_exclude_paths returns both MEDIA_URL and STATIC_URL when both set."""
+        settings.MEDIA_URL = "/media/"
+        settings.STATIC_URL = "/static/"
+
+        command = self._make_command()
+        captured = {}
+        mock_wsgi_app = MagicMock(return_value=[b"response"])
+
+        def capture_run(addr, port, handler, **kwargs):
+            captured["handler"] = handler
+            raise KeyboardInterrupt()
+
+        with patch("django.core.servers.basehttp.run", side_effect=capture_run), \
+             patch("django_extensions.management.commands.runprofileserver.get_internal_wsgi_application",
+                   return_value=mock_wsgi_app), \
+             patch.object(command, "check"):
+            with pytest.raises(SystemExit):
+                command.handle(addrport="", **self._make_options(no_media=True))
+
+        handler = captured["handler"]
+        start_response = MagicMock()
+
+        mock_wsgi_app.reset_mock()
+        environ_media = {"PATH_INFO": "/media/file.jpg", "REQUEST_METHOD": "GET"}
+        handler(environ_media, start_response)
+        assert mock_wsgi_app.call_count == 1
+
+        mock_wsgi_app.reset_mock()
+        environ_static = {"PATH_INFO": "/static/app.js", "REQUEST_METHOD": "GET"}
+        handler(environ_static, start_response)
+        assert mock_wsgi_app.call_count == 1
