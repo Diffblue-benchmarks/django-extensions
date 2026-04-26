@@ -1127,3 +1127,82 @@ def test_instance_code_get_waiting_list(db):
     )
     lines = ic.get_waiting_list()
     assert isinstance(lines, list)
+
+
+# ---------------------------------------------------------------------------
+# InstanceCode.__init__ – uncovered lines 289, 301-303
+# ---------------------------------------------------------------------------
+
+@pytest.mark.django_db
+def test_instance_code_init_context_none_creates_empty_dict(db):
+    """Line 289: when context=None is passed, it is replaced with {}."""
+    user = User(username="ctx_none_test", id=99)
+    ic = InstanceCode(
+        instance=user,
+        id=99,
+        context=None,
+        options={"skip_autofield": True},
+    )
+    assert isinstance(ic.context, dict)
+    assert ic.context == {}
+
+
+@pytest.mark.django_db
+def test_instance_code_init_m2m_non_auto_created_skipped(db):
+    """Line 301: M2M field with auto_created=False triggers continue, so it is
+    not added to many_to_many_waiting_list."""
+    user = User(username="m2m_skip_test", id=42)
+
+    mock_through = MagicMock()
+    mock_through._meta.auto_created = False  # not auto_created → continue
+
+    mock_field = MagicMock()
+    mock_field.remote_field.through = mock_through
+    mock_field.name = "groups"
+
+    with patch.object(type(user._meta), "many_to_many", new_callable=lambda: property(lambda self: [mock_field])):
+        ic = InstanceCode(
+            instance=user,
+            id=1,
+            context={},
+            options={"skip_autofield": True},
+        )
+
+    assert mock_field not in ic.many_to_many_waiting_list
+
+
+def test_instance_code_init_m2m_attribute_error_handled():
+    """Lines 302-303: AttributeError on through._meta.auto_created is caught and
+    the field is still added to many_to_many_waiting_list."""
+    mock_through = MagicMock()
+    # Make accessing auto_created raise AttributeError
+    type(mock_through._meta).auto_created = property(
+        lambda self: (_ for _ in ()).throw(AttributeError("no auto_created"))
+    )
+
+    mock_field = MagicMock()
+    mock_field.remote_field.through = mock_through
+    mock_field.name = "fake_m2m"
+
+    mock_model_meta = MagicMock()
+    mock_model_meta.fields = []
+    mock_model_meta.many_to_many = [mock_field]
+    mock_model_meta.db_table = "fake_table"
+
+    class FakeModel:
+        _meta = mock_model_meta
+
+    mock_instance = MagicMock()
+    mock_instance._meta = mock_model_meta
+    mock_instance.__class__ = FakeModel
+    # Make getattr(instance, field.name).all() return []
+    getattr(mock_instance, "fake_m2m").all.return_value = []
+
+    ic = InstanceCode(
+        instance=mock_instance,
+        id=1,
+        context={},
+        options={"skip_autofield": True},
+    )
+
+    assert mock_field in ic.many_to_many_waiting_list
