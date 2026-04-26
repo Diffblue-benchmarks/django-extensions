@@ -325,3 +325,49 @@ class TestSyncdata:
         self._cmd().syncdata(["suffixed.json"], make_syncdata_options())
 
         assert Author.objects.filter(name="SuffixAuthor").exists()
+
+    def test_exception_during_deserialization_raises_syncdata_error(self, tmp_path, settings):
+        # Lines 226-232: except Exception block wraps deserialization errors in SyncDataError
+        (tmp_path / "badfix.json").write_text("not valid json content")
+        settings.FIXTURE_DIRS = [str(tmp_path)]
+
+        with pytest.raises(SyncDataError, match="Problem installing fixture"):
+            self._cmd().syncdata(["badfix"], make_syncdata_options())
+
+    def test_show_traceback_on_deserialize_exception(self, tmp_path, settings):
+        # Lines 230-231: traceback.print_exc() is called when show_traceback=True
+        from unittest.mock import patch
+
+        (tmp_path / "badfix2.json").write_text("not valid json")
+        settings.FIXTURE_DIRS = [str(tmp_path)]
+
+        with patch("traceback.print_exc") as mock_print_exc:
+            with pytest.raises(SyncDataError):
+                self._cmd().syncdata(["badfix2"], make_syncdata_options(traceback=True))
+        mock_print_exc.assert_called_once()
+
+    def test_keyboard_interrupt_reraises_during_deserialization(self, tmp_path, settings):
+        # Lines 224-225: KeyboardInterrupt is re-raised, not swallowed by except Exception
+        from unittest.mock import patch
+        import django_extensions.management.commands.syncdata as syncdata_mod
+
+        (tmp_path / "kbdfix.json").write_text(make_author_fixture(901, "KbdAuthor"))
+        settings.FIXTURE_DIRS = [str(tmp_path)]
+
+        with patch.object(syncdata_mod.serializers, "deserialize", side_effect=KeyboardInterrupt):
+            with pytest.raises(KeyboardInterrupt):
+                self._cmd().syncdata(["kbdfix"], make_syncdata_options())
+
+    def test_sequence_sql_executed_and_logged_at_verbosity_2(self, tmp_path, settings, capsys):
+        # Lines 262-265: sequence SQL is executed and logged when verbosity > 1
+        from unittest.mock import patch
+        from django.db import connections as dj_connections
+
+        (tmp_path / "seqfix.json").write_text(make_author_fixture(1001, "SeqAuthor"))
+        settings.FIXTURE_DIRS = [str(tmp_path)]
+
+        conn = dj_connections[DEFAULT_DB_ALIAS]
+        with patch.object(conn.ops, "sequence_reset_sql", return_value=["-- reset seq"]):
+            self._cmd().syncdata(["seqfix"], make_syncdata_options(verbosity=2))
+
+        assert "Resetting sequences" in capsys.readouterr().out
