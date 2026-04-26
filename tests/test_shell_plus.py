@@ -416,6 +416,81 @@ class TestCommandGenerateKernelSpecs:
             cmd.generate_kernel_specs(mock_app, [])
         assert mock_ks.display_name == "My Kernel"
 
+    def _make_mock_app_with_ks(self, env=None):
+        mock_ks = MagicMock()
+        mock_ks.argv = []
+        mock_ks.env = env if env is not None else {}
+        mock_ks.display_name = ""
+        mock_ksm = MagicMock()
+        mock_ksm.get_kernel_spec.return_value = mock_ks
+        mock_app = MagicMock()
+        mock_app.kernel_spec_manager = mock_ksm
+        return mock_app, mock_ks
+
+    def test_generate_kernel_specs_sets_pythonpath_when_manage_py_dir_not_in_path(self):
+        cmd = Command()
+        mock_app, mock_ks = self._make_mock_app_with_ks(env={})
+
+        with patch("sys.argv", ["/project/manage.py"]), \
+             patch("os.path.realpath", return_value="/project/manage.py"), \
+             patch("os.path.isdir", return_value=True), \
+             override_settings():
+            cmd.generate_kernel_specs(mock_app, [])
+
+        assert "PYTHONPATH" in mock_ks.env
+        assert "/project" in mock_ks.env["PYTHONPATH"]
+
+    def test_generate_kernel_specs_does_not_duplicate_manage_py_dir_in_pythonpath(self):
+        cmd = Command()
+        mock_app, mock_ks = self._make_mock_app_with_ks(env={"PYTHONPATH": "/project"})
+
+        with patch("sys.argv", ["/project/manage.py"]), \
+             patch("os.path.realpath", return_value="/project/manage.py"), \
+             patch("os.path.isdir", return_value=True), \
+             override_settings():
+            cmd.generate_kernel_specs(mock_app, [])
+
+        parts = mock_ks.env["PYTHONPATH"].split(os.pathsep)
+        assert parts.count("/project") == 1
+
+    def test_generate_kernel_specs_appends_manage_py_dir_to_existing_pythonpath(self):
+        cmd = Command()
+        mock_app, mock_ks = self._make_mock_app_with_ks(env={"PYTHONPATH": "/other"})
+
+        with patch("sys.argv", ["/project/manage.py"]), \
+             patch("os.path.realpath", return_value="/project/manage.py"), \
+             patch("os.path.isdir", return_value=True), \
+             override_settings():
+            cmd.generate_kernel_specs(mock_app, [])
+
+        parts = mock_ks.env["PYTHONPATH"].split(os.pathsep)
+        assert "/other" in parts
+        assert "/project" in parts
+
+    def test_generate_kernel_specs_skips_pythonpath_when_not_manage_py(self):
+        cmd = Command()
+        mock_app, mock_ks = self._make_mock_app_with_ks(env={})
+
+        with patch("sys.argv", ["/project/runserver.py"]), \
+             patch("os.path.realpath", return_value="/project/runserver.py"), \
+             patch("os.path.isdir", return_value=True), \
+             override_settings():
+            cmd.generate_kernel_specs(mock_app, [])
+
+        assert "PYTHONPATH" not in mock_ks.env
+
+    def test_generate_kernel_specs_skips_pythonpath_when_isdir_false(self):
+        cmd = Command()
+        mock_app, mock_ks = self._make_mock_app_with_ks(env={})
+
+        with patch("sys.argv", ["/project/manage.py"]), \
+             patch("os.path.realpath", return_value="/project/manage.py"), \
+             patch("os.path.isdir", return_value=False), \
+             override_settings():
+            cmd.generate_kernel_specs(mock_app, [])
+
+        assert "PYTHONPATH" not in mock_ks.env
+
 
 # ---------------------------------------------------------------------------
 # Command.get_kernel (ImportError path)
