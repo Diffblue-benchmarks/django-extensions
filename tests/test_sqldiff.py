@@ -1622,3 +1622,263 @@ class TestMySQLDiffFindUniqueMissingInDb:
             if d[0] == "unique-missing-in-db" and "app_label" in str(d[1])
         ]
         assert len(unique_together_diffs) == 0
+
+
+# ---- Tests for MySQLDiff.find_index_missing_in_model ----
+
+def _make_mock_field(column, primary_key=False, unique=False, db_index=False,
+                     spatial_index=False, db_check_result=None, db_type_result="varchar(100)"):
+    field = MagicMock()
+    field.column = column
+    field.primary_key = primary_key
+    field.unique = unique
+    field.db_index = db_index
+    field.spatial_index = spatial_index
+    field.db_check = MagicMock(return_value=db_check_result)
+    field.db_type = MagicMock(return_value=db_type_result)
+    return field
+
+
+def _make_index_constraint(columns, index=False, unique=False, primary_key=False,
+                            foreign_key=None, check=False, type="idx", orders=None):
+    return {
+        "columns": columns,
+        "index": index,
+        "unique": unique,
+        "primary_key": primary_key,
+        "foreign_key": foreign_key,
+        "check": check,
+        "type": type,
+        "orders": orders,
+    }
+
+
+@pytest.mark.django_db
+class TestMySQLDiffFindIndexMissingInModel:
+    """Tests for MySQLDiff.find_index_missing_in_model (lines 1122-1185)."""
+
+    def _make_diff(self):
+        diff = make_mysql_diff()
+        diff.add_app_model_marker("testapp", "TestModel")
+        return diff
+
+    def _make_meta(self, index_names=None):
+        meta = MagicMock()
+        meta.proxy = False
+        meta.local_fields = []
+        if index_names:
+            idx_mocks = []
+            for name in index_names:
+                idx = MagicMock()
+                idx.name = name
+                idx.fields = []
+                idx_mocks.append(idx)
+            meta.indexes = idx_mocks
+        else:
+            meta.indexes = []
+        meta.index_together = []
+        meta.unique_together = []
+        meta.constraints = []
+        return meta
+
+    def test_empty_constraints_no_differences(self):
+        diff = self._make_diff()
+        meta = self._make_meta()
+        with patch("django_extensions.management.commands.sqldiff.all_local_fields", return_value=[]):
+            diff.find_index_missing_in_model(meta, {}, {}, "test_table")
+        assert diff.differences[0][2] == []
+
+    def test_constraint_in_meta_index_names_is_skipped(self):
+        diff = self._make_diff()
+        meta = self._make_meta(index_names=["my_idx"])
+        constraints = {"my_idx": _make_index_constraint(["col1"], index=True)}
+        with patch("django_extensions.management.commands.sqldiff.all_local_fields", return_value=[]):
+            diff.find_index_missing_in_model(meta, {}, constraints, "test_table")
+        assert diff.differences[0][2] == []
+
+    def test_unique_not_index_constraint_is_skipped(self):
+        diff = self._make_diff()
+        meta = self._make_meta()
+        constraints = {"uq_constraint": _make_index_constraint(["col1"], unique=True, index=False)}
+        with patch("django_extensions.management.commands.sqldiff.all_local_fields", return_value=[]):
+            diff.find_index_missing_in_model(meta, {}, constraints, "test_table")
+        assert diff.differences[0][2] == []
+
+    def test_single_col_field_not_in_model_adds_difference(self):
+        diff = self._make_diff()
+        meta = self._make_meta()
+        constraints = {"idx_missing": _make_index_constraint(["nonexistent_col"], index=True)}
+        with patch("django_extensions.management.commands.sqldiff.all_local_fields", return_value=[]):
+            diff.find_index_missing_in_model(meta, {}, constraints, "test_table")
+        diffs = diff.differences[0][2]
+        assert len(diffs) == 1
+        assert diffs[0][0] == "index-missing-in-model"
+        assert diffs[0][1][0] == "test_table"
+        assert diffs[0][1][1] == "idx_missing"
+
+    def test_single_col_primary_key_match_is_skipped(self):
+        diff = self._make_diff()
+        meta = self._make_meta()
+        field = _make_mock_field("id", primary_key=True)
+        with patch("django_extensions.management.commands.sqldiff.all_local_fields", return_value=[field]):
+            constraints = {"pk_idx": _make_index_constraint(["id"], primary_key=True)}
+            diff.find_index_missing_in_model(meta, {}, constraints, "test_table")
+        assert diff.differences[0][2] == []
+
+    def test_single_col_foreign_key_match_is_skipped(self):
+        diff = self._make_diff()
+        meta = self._make_meta()
+        from django.contrib.auth.models import Permission
+        fk_field = Permission._meta.get_field("content_type")
+        assert isinstance(fk_field, models.ForeignKey)
+        assert fk_field.db_constraint is True
+        with patch("django_extensions.management.commands.sqldiff.all_local_fields", return_value=[fk_field]):
+            constraints = {
+                "fk_idx": _make_index_constraint(
+                    [fk_field.column],
+                    foreign_key=("django_content_type", "id"),
+                )
+            }
+            diff.find_index_missing_in_model(meta, {}, constraints, "auth_permission")
+        assert diff.differences[0][2] == []
+
+    def test_single_col_unique_field_match_is_skipped(self):
+        diff = self._make_diff()
+        meta = self._make_meta()
+        field = _make_mock_field("username", primary_key=False, unique=True)
+        with patch("django_extensions.management.commands.sqldiff.all_local_fields", return_value=[field]):
+            # unique=True AND index=True passes the early "unique and not index" skip
+            constraints = {"uq_idx": _make_index_constraint(["username"], unique=True, index=True)}
+            diff.find_index_missing_in_model(meta, {}, constraints, "test_table")
+        assert diff.differences[0][2] == []
+
+    def test_single_col_index_with_orders_and_unique_field_is_skipped(self):
+        diff = self._make_diff()
+        meta = self._make_meta()
+        # unique=False on constraint so the unique-field check at line 1156 won't trigger
+        field = _make_mock_field("slug", primary_key=False, unique=True)
+        with patch("django_extensions.management.commands.sqldiff.all_local_fields", return_value=[field]):
+            constraints = {
+                "slug_like_idx": _make_index_constraint(
+                    ["slug"], index=True, unique=False, type="idx", orders=["ASC"]
+                )
+            }
+            diff.find_index_missing_in_model(meta, {}, constraints, "test_table")
+        assert diff.differences[0][2] == []
+
+    def test_single_col_db_index_field_match_is_skipped(self):
+        diff = self._make_diff()
+        meta = self._make_meta()
+        field = _make_mock_field("email", primary_key=False, unique=False, db_index=True)
+        with patch("django_extensions.management.commands.sqldiff.all_local_fields", return_value=[field]):
+            # orders=None so the orders-check won't trigger
+            constraints = {"email_idx": _make_index_constraint(["email"], index=True, orders=None)}
+            diff.find_index_missing_in_model(meta, {}, constraints, "test_table")
+        assert diff.differences[0][2] == []
+
+    def test_single_col_check_constraint_is_skipped(self):
+        diff = self._make_diff()
+        meta = self._make_meta()
+        field = _make_mock_field(
+            "age", primary_key=False, unique=False, db_index=False,
+            db_check_result="age > 0"
+        )
+        with patch("django_extensions.management.commands.sqldiff.all_local_fields", return_value=[field]):
+            constraints = {"age_check": _make_index_constraint(["age"], check=True)}
+            diff.find_index_missing_in_model(meta, {}, constraints, "test_table")
+        assert diff.differences[0][2] == []
+
+    def test_single_col_spatial_index_is_skipped(self):
+        diff = self._make_diff()
+        meta = self._make_meta()
+        field = _make_mock_field(
+            "location", primary_key=False, unique=False, db_index=False,
+            spatial_index=True, db_check_result=None
+        )
+        with patch("django_extensions.management.commands.sqldiff.all_local_fields", return_value=[field]):
+            constraints = {"location_idx": _make_index_constraint(["location"], index=True)}
+            diff.find_index_missing_in_model(meta, {}, constraints, "test_table")
+        assert diff.differences[0][2] == []
+
+    def test_single_col_no_matching_condition_adds_difference(self):
+        diff = self._make_diff()
+        meta = self._make_meta()
+        field = _make_mock_field(
+            "description", primary_key=False, unique=False, db_index=False,
+            spatial_index=False, db_check_result=None
+        )
+        with patch("django_extensions.management.commands.sqldiff.all_local_fields", return_value=[field]):
+            constraints = {"desc_idx": _make_index_constraint(["description"], index=True)}
+            diff.find_index_missing_in_model(meta, {}, constraints, "test_table")
+        diffs = diff.differences[0][2]
+        assert len(diffs) == 1
+        assert diffs[0][0] == "index-missing-in-model"
+
+    def test_multi_col_matches_index_together_is_skipped(self):
+        diff = self._make_diff()
+        meta = self._make_meta()
+        field1 = _make_mock_field("first_name")
+        field2 = _make_mock_field("last_name")
+        with patch("django_extensions.management.commands.sqldiff.all_local_fields", return_value=[field1, field2]):
+            with patch.object(diff, "get_index_together", return_value=[("first_name", "last_name")]):
+                with patch.object(diff, "get_unique_together", return_value=[]):
+                    constraints = {
+                        "name_idx": _make_index_constraint(["first_name", "last_name"], index=True)
+                    }
+                    diff.find_index_missing_in_model(meta, {}, constraints, "test_table")
+        assert diff.differences[0][2] == []
+
+    def test_multi_col_matches_unique_together_is_skipped(self):
+        diff = self._make_diff()
+        meta = self._make_meta()
+        field1 = _make_mock_field("first_name")
+        field2 = _make_mock_field("last_name")
+        with patch("django_extensions.management.commands.sqldiff.all_local_fields", return_value=[field1, field2]):
+            with patch.object(diff, "get_index_together", return_value=[]):
+                with patch.object(diff, "get_unique_together", return_value=[("first_name", "last_name")]):
+                    constraints = {
+                        "name_uniq_idx": _make_index_constraint(
+                            ["first_name", "last_name"], index=True, unique=True
+                        )
+                    }
+                    diff.find_index_missing_in_model(meta, {}, constraints, "test_table")
+        assert diff.differences[0][2] == []
+
+    def test_multi_col_no_match_adds_difference(self):
+        diff = self._make_diff()
+        meta = self._make_meta()
+        field1 = _make_mock_field("first_name")
+        field2 = _make_mock_field("last_name")
+        with patch("django_extensions.management.commands.sqldiff.all_local_fields", return_value=[field1, field2]):
+            with patch.object(diff, "get_index_together", return_value=[]):
+                with patch.object(diff, "get_unique_together", return_value=[]):
+                    constraints = {
+                        "name_idx": _make_index_constraint(["first_name", "last_name"], index=True)
+                    }
+                    diff.find_index_missing_in_model(meta, {}, constraints, "test_table")
+        diffs = diff.differences[0][2]
+        assert len(diffs) == 1
+        assert diffs[0][0] == "index-missing-in-model"
+
+    def test_multiple_constraints_mixed_results(self):
+        diff = self._make_diff()
+        meta = self._make_meta(index_names=["named_idx"])
+        field = _make_mock_field("col1", db_index=True)
+        with patch("django_extensions.management.commands.sqldiff.all_local_fields", return_value=[field]):
+            with patch.object(diff, "get_index_together", return_value=[]):
+                with patch.object(diff, "get_unique_together", return_value=[]):
+                    constraints = {
+                        "named_idx": _make_index_constraint(["col1"], index=True),
+                        "uq_only": _make_index_constraint(["col1"], unique=True, index=False),
+                        "db_idx": _make_index_constraint(["col1"], index=True),
+                        "extra_idx": _make_index_constraint(["nonexistent"], index=True),
+                    }
+                    diff.find_index_missing_in_model(meta, {}, constraints, "test_table")
+        diffs = diff.differences[0][2]
+        # named_idx -> skipped (in meta_index_names)
+        # uq_only -> skipped (unique and not index)
+        # db_idx -> skipped (field.db_index=True)
+        # extra_idx -> adds difference (field not in model)
+        assert len(diffs) == 1
+        assert diffs[0][0] == "index-missing-in-model"
+        assert diffs[0][1][1] == "extra_idx"
