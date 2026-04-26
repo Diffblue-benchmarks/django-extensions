@@ -486,6 +486,64 @@ class TestCommandRenderOutputPygraphviz:
             mock_agraph.layout.assert_called_once_with(prog="dot")
             mock_agraph.draw.assert_called_once_with(output_file)
 
+    def test_render_output_pygraphviz_old_version_uses_tmpfile(self, tmp_path):
+        from django_extensions.management.commands.graph_models import Command
+
+        cmd = Command()
+        output_file = str(tmp_path / "out.png")
+        mock_pygraphviz = MagicMock()
+        mock_pygraphviz.__version__ = "0.35"
+        mock_agraph = MagicMock()
+        mock_pygraphviz.AGraph.return_value = mock_agraph
+
+        mock_tmpfile = MagicMock()
+        mock_tmpfile.name = "/tmp/fakefile"
+
+        with patch(
+            "django_extensions.management.commands.graph_models.HAS_PYGRAPHVIZ",
+            True,
+        ), patch(
+            "django_extensions.management.commands.graph_models.pygraphviz",
+            mock_pygraphviz,
+            create=True,
+        ), patch(
+            "django_extensions.management.commands.graph_models.tempfile.NamedTemporaryFile",
+            return_value=mock_tmpfile,
+        ):
+            cmd.render_output_pygraphviz(
+                b"digraph {}", layout="dot", outputfile=output_file
+            )
+            mock_tmpfile.write.assert_called_once_with(b"digraph {}")
+            mock_tmpfile.seek.assert_called_once_with(0)
+            mock_pygraphviz.AGraph.assert_called_once_with("/tmp/fakefile")
+            mock_agraph.layout.assert_called_once_with(prog="dot")
+            mock_agraph.draw.assert_called_once_with(output_file)
+
+    def test_render_output_pygraphviz_invalid_version_string_passes(self, tmp_path):
+        from django_extensions.management.commands.graph_models import Command
+
+        cmd = Command()
+        output_file = str(tmp_path / "out.png")
+        mock_pygraphviz = MagicMock()
+        mock_pygraphviz.__version__ = "1.x.y"
+        mock_agraph = MagicMock()
+        mock_pygraphviz.AGraph.return_value = mock_agraph
+
+        with patch(
+            "django_extensions.management.commands.graph_models.HAS_PYGRAPHVIZ",
+            True,
+        ), patch(
+            "django_extensions.management.commands.graph_models.pygraphviz",
+            mock_pygraphviz,
+            create=True,
+        ):
+            cmd.render_output_pygraphviz(
+                "digraph {}", layout="dot", outputfile=output_file
+            )
+            mock_pygraphviz.AGraph.assert_called_once_with("digraph {}")
+            mock_agraph.layout.assert_called_once_with(prog="dot")
+            mock_agraph.draw.assert_called_once_with(output_file)
+
 
 class TestCommandRenderOutputPydot:
     def test_render_output_pydot_raises_when_not_installed(self):
