@@ -1882,3 +1882,105 @@ class TestMySQLDiffFindIndexMissingInModel:
         assert len(diffs) == 1
         assert diffs[0][0] == "index-missing-in-model"
         assert diffs[0][1][1] == "extra_idx"
+
+
+# ---- Tests for MySQLDiff.get_field_db_type ----
+
+class TestMySQLDiffGetFieldDbType:
+    """Tests targeting uncovered lines in MySQLDiff.get_field_db_type (lines 1094-1120)."""
+
+    def _make_diff(self):
+        diff = make_mysql_diff()
+        diff.add_app_model_marker("myapp", "MyModel")
+        diff.auto_increment = set()
+        return diff
+
+    def _make_description(self, name="col", type_code=12):
+        return (name, type_code, None, None, None, None, False)
+
+    def test_returns_none_when_super_returns_none(self):
+        diff = self._make_diff()
+        description = self._make_description()
+        with patch.object(SQLDiff, "get_field_db_type", return_value=None):
+            result = diff.get_field_db_type(description, field=None, table_name=None)
+        assert result is None
+
+    def test_returns_db_type_unchanged_without_field(self):
+        diff = self._make_diff()
+        description = self._make_description()
+        with patch.object(SQLDiff, "get_field_db_type", return_value="integer"):
+            result = diff.get_field_db_type(description, field=None, table_name=None)
+        assert result == "integer"
+
+    def test_char_varchar_correction_converts_varchar_to_char(self):
+        diff = self._make_diff()
+        description = self._make_description()
+        field = MagicMock()
+        field.column = "col"
+        with patch.object(SQLDiff, "get_field_db_type", return_value="varchar(100)"):
+            with patch.object(diff, "get_field_model_type", return_value="char(100)"):
+                result = diff.get_field_db_type(description, field=field, table_name="my_table")
+        assert result == "char(100)"
+
+    def test_no_char_correction_when_types_match(self):
+        diff = self._make_diff()
+        description = self._make_description()
+        field = MagicMock()
+        field.column = "col"
+        with patch.object(SQLDiff, "get_field_db_type", return_value="varchar(100)"):
+            with patch.object(diff, "get_field_model_type", return_value="varchar(100)"):
+                result = diff.get_field_db_type(description, field=field, table_name="my_table")
+        assert result == "varchar(100)"
+
+    def test_bool_integer_correction_converts_to_bool(self):
+        diff = self._make_diff()
+        description = self._make_description()
+        field = MagicMock()
+        field.column = "col"
+        with patch.object(SQLDiff, "get_field_db_type", return_value="integer"):
+            with patch.object(diff, "get_field_model_type", return_value="bool"):
+                result = diff.get_field_db_type(description, field=field, table_name="my_table")
+        assert result == "bool"
+
+    def test_bool_field_non_integer_db_type_unchanged(self):
+        diff = self._make_diff()
+        description = self._make_description()
+        field = MagicMock()
+        field.column = "col"
+        with patch.object(SQLDiff, "get_field_db_type", return_value="tinyint(1)"):
+            with patch.object(diff, "get_field_model_type", return_value="bool"):
+                result = diff.get_field_db_type(description, field=field, table_name="my_table")
+        assert result == "tinyint(1)"
+
+    def test_auto_increment_appended_when_in_set(self):
+        diff = self._make_diff()
+        diff.auto_increment = {("my_table", "col")}
+        description = self._make_description()
+        field = MagicMock()
+        field.column = "col"
+        with patch.object(SQLDiff, "get_field_db_type", return_value="integer"):
+            with patch.object(diff, "get_field_model_type", return_value="integer"):
+                result = diff.get_field_db_type(description, field=field, table_name="my_table")
+        assert result == "integer AUTO_INCREMENT"
+
+    def test_auto_increment_not_duplicated_when_already_present(self):
+        diff = self._make_diff()
+        diff.auto_increment = {("my_table", "col")}
+        description = self._make_description()
+        field = MagicMock()
+        field.column = "col"
+        with patch.object(SQLDiff, "get_field_db_type", return_value="integer AUTO_INCREMENT"):
+            with patch.object(diff, "get_field_model_type", return_value="integer"):
+                result = diff.get_field_db_type(description, field=field, table_name="my_table")
+        assert result == "integer AUTO_INCREMENT"
+
+    def test_no_auto_increment_when_not_in_set(self):
+        diff = self._make_diff()
+        diff.auto_increment = set()
+        description = self._make_description()
+        field = MagicMock()
+        field.column = "col"
+        with patch.object(SQLDiff, "get_field_db_type", return_value="integer"):
+            with patch.object(diff, "get_field_model_type", return_value="integer"):
+                result = diff.get_field_db_type(description, field=field, table_name="my_table")
+        assert result == "integer"
