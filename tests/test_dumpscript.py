@@ -884,6 +884,41 @@ def test_instance_code_skip_caches_result(db):
     assert ic.skip() is True
 
 
+@pytest.mark.django_db
+def test_instance_code_skip_sets_context_none_when_subclass_parent(db):
+    """Cover lines 371-374: when model is parent of exactly one sub-object,
+    skip() sets context[key]=None and skip_me=True."""
+    user = User.objects.create_user(username="subclass_skip", password="pass")
+
+    # Build a mock sub-object whose _meta.parents contains User
+    sub_obj = MagicMock()
+    sub_obj._meta.parents = {User: None}
+
+    mock_collector = MagicMock()
+    mock_collector.data = {"some_model": [sub_obj]}
+
+    context = {"__available_models": set(), "__extra_imports": {}}
+    ic = InstanceCode(
+        instance=user,
+        id=1,
+        context=context,
+        options={"skip_autofield": True},
+    )
+
+    with patch(
+        "django_extensions.management.commands.dumpscript.Collector",
+        return_value=mock_collector,
+    ):
+        result = ic.skip()
+
+    assert result is True
+    assert ic.skip_me is True
+    pk_name = user._meta.pk.name
+    key = "%s_%s" % (User.__name__, getattr(user, pk_name))
+    assert key in context
+    assert context[key] is None
+
+
 # ---------------------------------------------------------------------------
 # InstanceCode.get_many_to_many_lines
 # ---------------------------------------------------------------------------
