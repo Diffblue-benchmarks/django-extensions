@@ -2912,3 +2912,212 @@ class TestSQLDiffBaseFindUniqueMissingInDbUncovered:
                 diff.find_unique_missing_in_db(meta, {}, table_constraints, "test_table")
         # unique_together combo is present in db_unique_columns => no difference added
         assert diff.differences[0][2] == []
+
+
+# ---- Tests for SQLDiff.get_field_db_type (base class, uncovered branches) ----
+
+def _make_basic_field(tablespace="public", column="col", geography=False, geom_type=None):
+    field = MagicMock()
+    field.db_tablespace = tablespace
+    field.column = column
+    field.geography = geography
+    field.geom_type = geom_type
+    return field
+
+
+def make_generic_diff(**option_overrides):
+    opts = make_options(**option_overrides)
+    return GenericSQLDiff([], opts, stdout=io.StringIO(), stderr=io.StringIO())
+
+
+class TestSQLDiffGetFieldDbTypeBase:
+    def test_data_types_reverse_override_used(self):
+        # Line 360: type_code found in DATA_TYPES_REVERSE_OVERRIDE
+        diff = make_generic_diff()
+        diff.add_app_model_marker("app", "Model")
+        diff.get_data_types_reverse_override = lambda: {999: "IntegerField"}
+        field = _make_basic_field()
+        result = diff.get_field_db_type(("col", 999, None, None, None, None, False), field, "my_table")
+        assert result is not None
+
+    def test_keyerror_unknown_type_returns_none_and_adds_comment(self):
+        # Lines 364-376: introspection raises KeyError, lookup returns None -> comment diff, return None
+        diff = make_generic_diff()
+        diff.add_app_model_marker("app", "Model")
+        with patch.object(diff.introspection, "get_field_type", side_effect=KeyError("unknown")):
+            result = diff.get_field_db_type(("col", 99999, None, None, None, None, False))
+        assert result is None
+        diffs = diff.differences[0][2]
+        assert any(d[0] == "comment" for d in diffs)
+
+    def test_keyerror_unknown_type_duplicate_comment_not_added(self):
+        # Lines 368-370: same key not added twice to unknown_db_fields
+        diff = make_generic_diff()
+        diff.add_app_model_marker("app", "Model")
+        with patch.object(diff.introspection, "get_field_type", side_effect=KeyError("unknown")):
+            diff.get_field_db_type(("col", 99999, None, None, None, None, False))
+            diff.get_field_db_type(("col", 99999, None, None, None, None, False))
+        diffs = diff.differences[0][2]
+        comment_diffs = [d for d in diffs if d[0] == "comment"]
+        assert len(comment_diffs) == 1
+
+    def test_keyerror_lookup_found_returns_type(self):
+        # Lines 364-365: KeyError from introspection, but get_field_db_type_lookup returns a valid type
+        diff = make_generic_diff()
+        diff.add_app_model_marker("app", "Model")
+        diff.get_field_db_type_lookup = lambda tc: "IntegerField"
+        with patch.object(diff.introspection, "get_field_type", side_effect=KeyError("unknown")):
+            field = _make_basic_field()
+            result = diff.get_field_db_type(("col", 99999, None, None, None, None, False), field, "my_table")
+        assert result is not None
+
+    def test_callable_reverse_type_is_called(self):
+        # Line 379: callable reverse_type is invoked to obtain the actual type name
+        diff = make_generic_diff()
+        diff.add_app_model_marker("app", "Model")
+        diff.get_data_types_reverse_override = lambda: {42: lambda: "IntegerField"}
+        field = _make_basic_field()
+        result = diff.get_field_db_type(("col", 42, None, None, None, None, False), field, "my_table")
+        assert result is not None
+
+    def test_dict_reverse_type_kwargs_and_name_extracted(self):
+        # Lines 384-385: dict reverse_type unpacks "kwargs" and "name"
+        diff = make_generic_diff()
+        diff.add_app_model_marker("app", "Model")
+        diff.get_data_types_reverse_override = lambda: {42: {"name": "CharField", "kwargs": {}}}
+        field = _make_basic_field()
+        result = diff.get_field_db_type(("col", 42, None, None, None, None, False), field, "my_table")
+        assert result is not None
+
+    def test_gis_point_field_type_code_sets_point_field(self):
+        # Line 392: type_code=16946, field.geom_type=="POINT" -> reverse_type set to PointField path
+        diff = make_generic_diff()
+        diff.add_app_model_marker("app", "Model")
+        diff.get_data_types_reverse_override = lambda: {16946: "SomeGeoField"}
+        field = _make_basic_field(geom_type="POINT")
+        with patch.object(diff, "get_field_class") as mock_cls:
+            mock_field_instance = MagicMock()
+            mock_field_instance.db_type.return_value = "geometry(Point,4326)"
+            mock_cls.return_value = MagicMock(return_value=mock_field_instance)
+            result = diff.get_field_db_type(("col", 16946, None, None, None, None, False), field, "my_table")
+        assert result == "geometry(Point,4326)"
+        call_arg = mock_cls.call_args[0][0]
+        assert "PointField" in call_arg
+
+    def test_tuple_reverse_type_unpacked(self):
+        # Lines 395-396: tuple reverse_type -> (type_name, kwargs_dict)
+        diff = make_generic_diff()
+        diff.add_app_model_marker("app", "Model")
+        diff.get_data_types_reverse_override = lambda: {42: ("CharField", {"max_length": 100})}
+        field = _make_basic_field()
+        result = diff.get_field_db_type(("col", 42, None, None, None, None, False), field, "my_table")
+        assert result is not None
+
+    def test_charfield_max_length_set_from_description(self):
+        # Line 399: reverse_type=="CharField" and description[3] truthy -> kwargs["max_length"]
+        diff = make_generic_diff()
+        diff.add_app_model_marker("app", "Model")
+        diff.get_data_types_reverse_override = lambda: {42: "CharField"}
+        field = _make_basic_field()
+        result = diff.get_field_db_type(("col", 42, None, 255, None, None, False), field, "my_table")
+        assert "255" in result
+
+    def test_decimalfield_sets_max_digits_and_decimal_places(self):
+        # Lines 402-403: DecimalField -> kwargs["max_digits"] and kwargs["decimal_places"] set
+        diff = make_generic_diff()
+        diff.add_app_model_marker("app", "Model")
+        diff.get_data_types_reverse_override = lambda: {42: "DecimalField"}
+        field = _make_basic_field()
+        with patch.object(diff, "get_field_class") as mock_cls:
+            mock_field_instance = MagicMock()
+            mock_field_instance.db_type.return_value = "decimal(10,2)"
+            mock_cls.return_value = MagicMock(return_value=mock_field_instance)
+            result = diff.get_field_db_type(("col", 42, None, None, 10, 2, False), field, "my_table")
+        assert result is not None
+        _, kwargs = mock_cls.return_value.call_args
+        assert kwargs.get("max_digits") == 10
+        assert kwargs.get("decimal_places") == 2
+
+    def test_decimalfield_null_scale_uses_zero(self):
+        # Line 403: description[5] is falsy (0) -> decimal_places = 0
+        diff = make_generic_diff()
+        diff.add_app_model_marker("app", "Model")
+        diff.get_data_types_reverse_override = lambda: {42: "DecimalField"}
+        field = _make_basic_field()
+        result = diff.get_field_db_type(("col", 42, None, None, 10, 0, False), field, "my_table")
+        assert result is not None
+
+    def test_geography_flag_added_to_kwargs(self):
+        # Line 413: field.geography==True -> kwargs["geography"]=True passed to field class
+        diff = make_generic_diff()
+        diff.add_app_model_marker("app", "Model")
+        diff.get_data_types_reverse_override = lambda: {42: "IntegerField"}
+        field = _make_basic_field(geography=True)
+        with patch.object(diff, "get_field_class") as mock_cls:
+            mock_field_instance = MagicMock()
+            mock_field_instance.db_type.return_value = "integer"
+            mock_cls.return_value = MagicMock(return_value=mock_field_instance)
+            result = diff.get_field_db_type(("col", 42, None, None, None, None, False), field, "my_table")
+        assert result == "integer"
+        # Verify geography=True was passed as a kwarg to the field constructor
+        _, kwargs = mock_cls.return_value.call_args
+        assert kwargs.get("geography") is True
+
+    def test_geometry_field_calls_get_geometry_type_with_geo_params(self):
+        # Lines 416-424: "GeometryField" -> get_geometry_type called, geo_params merged, full path built
+        diff = make_generic_diff()
+        diff.add_app_model_marker("app", "Model")
+        diff.get_data_types_reverse_override = lambda: {42: "GeometryField"}
+        field = _make_basic_field()
+        mock_geo = MagicMock(return_value=("PolygonField", {"srid": 4326}))
+        diff.introspection.get_geometry_type = mock_geo
+        with patch.object(diff, "get_field_class") as mock_cls:
+            mock_field_instance = MagicMock()
+            mock_field_instance.db_type.return_value = "geometry"
+            mock_cls.return_value = MagicMock(return_value=mock_field_instance)
+            result = diff.get_field_db_type(("geo_col", 42, None, None, None, None, False), field, "my_table")
+        mock_geo.assert_called_once_with("my_table", "geo_col")
+        call_arg = mock_cls.call_args[0][0]
+        assert "django.contrib.gis.db.models.fields.PolygonField" == call_arg
+        assert result == "geometry"
+
+    def test_geometry_field_no_geo_params_skips_update(self):
+        # Lines 416, 419, 422: geo_params falsy -> kwargs.update not called for geo_params
+        diff = make_generic_diff()
+        diff.add_app_model_marker("app", "Model")
+        diff.get_data_types_reverse_override = lambda: {42: "GeometryField"}
+        field = _make_basic_field()
+        diff.introspection.get_geometry_type = MagicMock(return_value=("PolygonField", {}))
+        with patch.object(diff, "get_field_class") as mock_cls:
+            mock_field_instance = MagicMock()
+            mock_field_instance.db_type.return_value = "geometry"
+            mock_cls.return_value = MagicMock(return_value=mock_field_instance)
+            result = diff.get_field_db_type(("geo_col", 42, None, None, None, None, False), field, "my_table")
+        assert result == "geometry"
+
+    def test_unsigned_suffix_appended_when_field_in_unsigned_set(self):
+        # Line 442: field in self.unsigned, suffix not in db_type -> suffix appended
+        diff = make_generic_diff()
+        diff.add_app_model_marker("app", "Model")
+        diff.get_data_types_reverse_override = lambda: {42: "IntegerField"}
+        diff.unsigned_suffix = "UNSIGNED"
+        field = _make_basic_field(tablespace="public", column="col")
+        diff.unsigned = {("public", "my_table", "col")}
+        result = diff.get_field_db_type(("col", 42, None, None, None, None, False), field, "my_table")
+        assert result is not None
+        assert "UNSIGNED" in result
+
+    def test_unsigned_suffix_not_appended_when_already_present(self):
+        # Line 441 condition false: suffix already in db_type -> no duplicate
+        diff = make_generic_diff()
+        diff.add_app_model_marker("app", "Model")
+        diff.get_data_types_reverse_override = lambda: {42: "IntegerField"}
+        diff.unsigned_suffix = "UNSIGNED"
+        field = _make_basic_field(tablespace="public", column="col")
+        diff.unsigned = {("public", "my_table", "col")}
+        with patch.object(diff, "get_field_class") as mock_cls:
+            mock_field_instance = MagicMock()
+            mock_field_instance.db_type.return_value = "integer UNSIGNED"
+            mock_cls.return_value = MagicMock(return_value=mock_field_instance)
+            result = diff.get_field_db_type(("col", 42, None, None, None, None, False), field, "my_table")
+        assert result == "integer UNSIGNED"
