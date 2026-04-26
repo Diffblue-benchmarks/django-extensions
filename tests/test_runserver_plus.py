@@ -545,3 +545,404 @@ def test_werk_log_exception_falls_back_to_orig_log():
 
     orig_log.assert_called_once()
     mock_log.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Command.inner_run
+# ---------------------------------------------------------------------------
+
+from django.test import override_settings
+from django.core.management.base import CommandError
+
+_RSP_MODULE = "django_extensions.management.commands.runserver_plus"
+
+_BASE_OPTIONS = {
+    "keep_meta_shutdown_func": False,
+    "threaded": True,
+    "use_reloader": False,
+    "open_browser": False,
+    "reloader_interval": 1,
+    "reloader_type": "auto",
+    "extra_files": [],
+    "exclude_patterns": [],
+    "nopin": False,
+    "cert_path": None,
+    "key_file_path": None,
+    "use_static_handler": False,
+    "insecure_serving": False,
+}
+
+
+@pytest.fixture
+def inner_run_cmd():
+    cmd = Command()
+    cmd.stdout = MagicMock()
+    cmd.stderr = MagicMock()
+    cmd.style = MagicMock()
+    cmd.addr = "127.0.0.1"
+    cmd.port = "8000"
+    cmd._raw_ipv6 = False
+    cmd.show_startup_messages = False
+    cmd.check = MagicMock()
+    cmd.check_migrations = MagicMock()
+    cmd.get_handler = MagicMock(return_value=MagicMock())
+    return cmd
+
+
+def _run_inner(cmd, extra_opts=None, env_overrides=None, monkeypatch_obj=None):
+    """Helper: call inner_run with run_simple and signal mocked."""
+    opts = {**_BASE_OPTIONS, **(extra_opts or {})}
+    patches = [
+        patch(f"{_RSP_MODULE}.run_simple"),
+        patch(f"{_RSP_MODULE}.runserver_plus_started"),
+    ]
+    with patches[0] as mock_run, patches[1] as mock_signal:
+        cmd.inner_run(opts)
+    return mock_run, mock_signal
+
+
+# ── HAS_WERKZEUG = False ──────────────────────────────────────────────────
+
+
+def test_inner_run_raises_if_no_werkzeug(inner_run_cmd):
+    with patch(f"{_RSP_MODULE}.HAS_WERKZEUG", False):
+        with pytest.raises(CommandError, match="Werkzeug is required"):
+            inner_run_cmd.inner_run(_BASE_OPTIONS.copy())
+
+
+# ── DEBUG / color ─────────────────────────────────────────────────────────
+
+
+@pytest.mark.django_db
+def test_inner_run_debug_calls_set_werkzeug_log_color(inner_run_cmd):
+    with override_settings(DEBUG=True):
+        with patch(f"{_RSP_MODULE}.set_werkzeug_log_color") as mock_color:
+            _run_inner(inner_run_cmd)
+    mock_color.assert_called_once()
+
+
+@pytest.mark.django_db
+def test_inner_run_debug_log_color_failure_prints_warning(inner_run_cmd, capsys):
+    inner_run_cmd.show_startup_messages = True
+    with override_settings(DEBUG=True):
+        with patch(f"{_RSP_MODULE}.set_werkzeug_log_color", side_effect=Exception("fail")):
+            _run_inner(inner_run_cmd)
+    captured = capsys.readouterr()
+    assert "Wrapping internal werkzeug logger" in captured.out
+
+
+@pytest.mark.django_db
+def test_inner_run_debug_log_color_failure_silent_without_startup_msgs(inner_run_cmd, capsys):
+    inner_run_cmd.show_startup_messages = False
+    with override_settings(DEBUG=True):
+        with patch(f"{_RSP_MODULE}.set_werkzeug_log_color", side_effect=Exception("fail")):
+            _run_inner(inner_run_cmd)
+    captured = capsys.readouterr()
+    assert "Wrapping internal werkzeug logger" not in captured.out
+
+
+# ── startup messages ──────────────────────────────────────────────────────
+
+
+@pytest.mark.django_db
+def test_inner_run_shows_performing_system_checks(inner_run_cmd, capsys):
+    inner_run_cmd.show_startup_messages = True
+    _run_inner(inner_run_cmd)
+    captured = capsys.readouterr()
+    assert "Performing system checks" in captured.out
+
+
+@pytest.mark.django_db
+def test_inner_run_shows_development_server_running(inner_run_cmd, capsys):
+    inner_run_cmd.show_startup_messages = True
+    _run_inner(inner_run_cmd)
+    captured = capsys.readouterr()
+    assert "Development server is running" in captured.out
+
+
+@pytest.mark.django_db
+def test_inner_run_shows_werkzeug_debugger_line(inner_run_cmd, capsys):
+    inner_run_cmd.show_startup_messages = True
+    _run_inner(inner_run_cmd)
+    captured = capsys.readouterr()
+    assert "Werkzeug debugger" in captured.out
+
+
+@pytest.mark.django_db
+def test_inner_run_shows_quit_command_control_c_on_non_win32(inner_run_cmd, capsys):
+    inner_run_cmd.show_startup_messages = True
+    with patch(f"{_RSP_MODULE}.sys") as mock_sys:
+        mock_sys.platform = "linux"
+        _run_inner(inner_run_cmd)
+    captured = capsys.readouterr()
+    assert "CONTROL-C" in captured.out
+
+
+# ── check_errors exception path ───────────────────────────────────────────
+
+
+@pytest.mark.django_db
+def test_inner_run_check_errors_exception_writes_stderr(inner_run_cmd):
+    inner_run_cmd.check = MagicMock(side_effect=RuntimeError("system check failed"))
+    _run_inner(inner_run_cmd)
+    inner_run_cmd.stderr.write.assert_called()
+    call_args = inner_run_cmd.stderr.write.call_args[0][0]
+    assert "Error occurred during checks" in call_args
+
+
+# ── SSL context ───────────────────────────────────────────────────────────
+
+
+def test_inner_run_ssl_no_openssl_raises(inner_run_cmd):
+    opts = {**_BASE_OPTIONS, "cert_path": "/some/server.crt", "key_file_path": None}
+    with patch(f"{_RSP_MODULE}.HAS_OPENSSL", False):
+        with pytest.raises(CommandError, match="Python OpenSSL Library is required"):
+            inner_run_cmd.inner_run(opts)
+
+
+@pytest.mark.django_db
+def test_inner_run_ssl_uses_existing_cert_and_key(inner_run_cmd, tmp_path):
+    certfile = tmp_path / "server.crt"
+    keyfile = tmp_path / "server.key"
+    certfile.write_text("cert")
+    keyfile.write_text("key")
+    opts = {**_BASE_OPTIONS, "cert_path": str(certfile), "key_file_path": str(keyfile)}
+    with patch(f"{_RSP_MODULE}.HAS_OPENSSL", True):
+        mock_run, _ = _run_inner(inner_run_cmd, extra_opts={
+            "cert_path": str(certfile),
+            "key_file_path": str(keyfile),
+        })
+    call_kwargs = mock_run.call_args[1]
+    assert call_kwargs["ssl_context"] == (str(certfile), str(keyfile))
+
+
+@pytest.mark.django_db
+def test_inner_run_ssl_creates_devcert_when_files_missing(inner_run_cmd, tmp_path):
+    certfile = tmp_path / "server.crt"
+    keyfile = tmp_path / "server.key"
+    fake_ctx = ("fake.crt", "fake.key")
+    with patch(f"{_RSP_MODULE}.HAS_OPENSSL", True):
+        with patch(f"{_RSP_MODULE}.make_ssl_devcert", return_value=fake_ctx):
+            mock_run, _ = _run_inner(inner_run_cmd, extra_opts={
+                "cert_path": str(certfile),
+                "key_file_path": str(keyfile),
+            })
+    call_kwargs = mock_run.call_args[1]
+    assert call_kwargs["ssl_context"] == fake_ctx
+
+
+@pytest.mark.django_db
+def test_inner_run_ssl_adhoc_on_import_error(inner_run_cmd, tmp_path):
+    certfile = tmp_path / "server.crt"
+    keyfile = tmp_path / "server.key"
+    with patch(f"{_RSP_MODULE}.HAS_OPENSSL", True):
+        with patch(f"{_RSP_MODULE}.make_ssl_devcert", side_effect=ImportError("no devcert")):
+            mock_run, _ = _run_inner(inner_run_cmd, extra_opts={
+                "cert_path": str(certfile),
+                "key_file_path": str(keyfile),
+            })
+    call_kwargs = mock_run.call_args[1]
+    assert call_kwargs["ssl_context"] == "adhoc"
+
+
+@pytest.mark.django_db
+def test_inner_run_ssl_adhoc_import_error_prints_msg_with_startup(inner_run_cmd, tmp_path, capsys):
+    inner_run_cmd.show_startup_messages = True
+    certfile = tmp_path / "server.crt"
+    keyfile = tmp_path / "server.key"
+    with patch(f"{_RSP_MODULE}.HAS_OPENSSL", True):
+        with patch(f"{_RSP_MODULE}.make_ssl_devcert", side_effect=ImportError("no devcert")):
+            _run_inner(inner_run_cmd, extra_opts={
+                "cert_path": str(certfile),
+                "key_file_path": str(keyfile),
+            })
+    captured = capsys.readouterr()
+    assert "less than 0.9" in captured.out
+
+
+@pytest.mark.django_db
+def test_inner_run_no_ssl_context_when_no_cert(inner_run_cmd):
+    mock_run, _ = _run_inner(inner_run_cmd)
+    call_kwargs = mock_run.call_args[1]
+    assert call_kwargs["ssl_context"] is None
+
+
+# ── bind_url uses https when ssl_context set ──────────────────────────────
+
+
+@pytest.mark.django_db
+def test_inner_run_bind_url_uses_https_with_ssl(inner_run_cmd, tmp_path, capsys):
+    inner_run_cmd.show_startup_messages = True
+    certfile = tmp_path / "s.crt"
+    keyfile = tmp_path / "s.key"
+    certfile.write_text("c")
+    keyfile.write_text("k")
+    with patch(f"{_RSP_MODULE}.HAS_OPENSSL", True):
+        _run_inner(inner_run_cmd, extra_opts={
+            "cert_path": str(certfile),
+            "key_file_path": str(keyfile),
+        })
+    captured = capsys.readouterr()
+    assert "https://" in captured.out
+
+
+@pytest.mark.django_db
+def test_inner_run_bind_url_ipv6_format(inner_run_cmd, capsys):
+    inner_run_cmd.addr = "::1"
+    inner_run_cmd._raw_ipv6 = True
+    inner_run_cmd.show_startup_messages = True
+    _run_inner(inner_run_cmd)
+    captured = capsys.readouterr()
+    assert "[::1]" in captured.out
+
+
+# ── open_browser ──────────────────────────────────────────────────────────
+
+
+@pytest.mark.django_db
+def test_inner_run_open_browser(inner_run_cmd):
+    with patch(f"{_RSP_MODULE}.webbrowser") as mock_browser:
+        _run_inner(inner_run_cmd, extra_opts={"open_browser": True})
+    mock_browser.open.assert_called_once()
+
+
+@pytest.mark.django_db
+def test_inner_run_no_open_browser_by_default(inner_run_cmd):
+    with patch(f"{_RSP_MODULE}.webbrowser") as mock_browser:
+        _run_inner(inner_run_cmd)
+    mock_browser.open.assert_not_called()
+
+
+# ── use_reloader + i18n → add .mo files ──────────────────────────────────
+
+
+@pytest.mark.django_db
+def test_inner_run_use_reloader_adds_mo_files(inner_run_cmd, monkeypatch):
+    monkeypatch.delenv("WERKZEUG_RUN_MAIN", raising=False)
+    mo_files = ["/path/to/messages.mo", "/path/to/other.py"]
+    with override_settings(USE_I18N=True):
+        with patch(f"{_RSP_MODULE}.gen_filenames", return_value=mo_files):
+            with patch(f"{_RSP_MODULE}.DebuggedApplication", return_value=MagicMock()):
+                _run_inner(inner_run_cmd, extra_opts={"use_reloader": True})
+    assert "/path/to/messages.mo" in inner_run_cmd.extra_files
+    assert "/path/to/other.py" not in inner_run_cmd.extra_files
+
+
+# ── RUNSERVER_PLUS_EXTRA_FILES setting ────────────────────────────────────
+
+
+@pytest.mark.django_db
+def test_inner_run_extra_files_from_settings(inner_run_cmd):
+    with override_settings(RUNSERVER_PLUS_EXTRA_FILES=["/extra/file.py"]):
+        _run_inner(inner_run_cmd)
+    assert "/extra/file.py" in inner_run_cmd.extra_files
+
+
+# ── RUNSERVER_PLUS_EXCLUDE_PATTERNS setting ───────────────────────────────
+
+
+@pytest.mark.django_db
+def test_inner_run_exclude_patterns_from_settings(inner_run_cmd):
+    with override_settings(RUNSERVER_PLUS_EXCLUDE_PATTERNS=["*.pyc"]):
+        mock_run, _ = _run_inner(inner_run_cmd)
+    call_kwargs = mock_run.call_args[1]
+    assert "*.pyc" in call_kwargs["exclude_patterns"]
+
+
+# ── use_reloader=False sets WERKZEUG_RUN_MAIN ─────────────────────────────
+
+
+@pytest.mark.django_db
+def test_inner_run_no_reloader_sets_werkzeug_run_main(inner_run_cmd, monkeypatch):
+    monkeypatch.delenv("WERKZEUG_RUN_MAIN", raising=False)
+    _run_inner(inner_run_cmd, extra_opts={"use_reloader": False})
+    assert os.environ.get("WERKZEUG_RUN_MAIN") == "true"
+
+
+# ── nopin → WERKZEUG_DEBUG_PIN = "off" ───────────────────────────────────
+
+
+@pytest.mark.django_db
+def test_inner_run_nopin_sets_werkzeug_debug_pin(inner_run_cmd, monkeypatch):
+    monkeypatch.delenv("WERKZEUG_RUN_MAIN", raising=False)
+    monkeypatch.delenv("WERKZEUG_DEBUG_PIN", raising=False)
+    with patch(f"{_RSP_MODULE}.DebuggedApplication", return_value=MagicMock()):
+        _run_inner(inner_run_cmd, extra_opts={"use_reloader": True, "nopin": True})
+    assert os.environ.get("WERKZEUG_DEBUG_PIN") == "off"
+
+
+# ── DebuggedApplication wrapping ─────────────────────────────────────────
+
+
+@pytest.mark.django_db
+def test_inner_run_debugged_application_created(inner_run_cmd, monkeypatch):
+    monkeypatch.delenv("WERKZEUG_RUN_MAIN", raising=False)
+    with patch(f"{_RSP_MODULE}.DebuggedApplication") as mock_debugged:
+        mock_debugged.return_value = MagicMock()
+        _run_inner(inner_run_cmd, extra_opts={"use_reloader": True})
+    mock_debugged.assert_called_once()
+
+
+@pytest.mark.django_db
+def test_inner_run_no_debugged_application_when_run_main_true(inner_run_cmd, monkeypatch):
+    monkeypatch.setenv("WERKZEUG_RUN_MAIN", "true")
+    with patch(f"{_RSP_MODULE}.DebuggedApplication") as mock_debugged:
+        _run_inner(inner_run_cmd, extra_opts={"use_reloader": True})
+    mock_debugged.assert_not_called()
+
+
+# ── runserver_plus_started signal and run_simple ──────────────────────────
+
+
+@pytest.mark.django_db
+def test_inner_run_sends_started_signal(inner_run_cmd):
+    _, mock_signal = _run_inner(inner_run_cmd)
+    mock_signal.send.assert_called_once_with(sender=inner_run_cmd)
+
+
+@pytest.mark.django_db
+def test_inner_run_calls_run_simple_with_addr_and_port(inner_run_cmd):
+    mock_run, _ = _run_inner(inner_run_cmd)
+    args = mock_run.call_args[0]
+    assert args[0] == "127.0.0.1"
+    assert args[1] == 8000
+
+
+@pytest.mark.django_db
+def test_inner_run_run_simple_threaded_kwarg(inner_run_cmd):
+    mock_run, _ = _run_inner(inner_run_cmd, extra_opts={"threaded": True})
+    assert mock_run.call_args[1]["threaded"] is True
+
+
+@pytest.mark.django_db
+def test_inner_run_run_simple_reloader_interval(inner_run_cmd):
+    mock_run, _ = _run_inner(inner_run_cmd, extra_opts={"reloader_interval": 3})
+    assert mock_run.call_args[1]["reloader_interval"] == 3
+
+
+# ── USE_STATICFILES handler ───────────────────────────────────────────────
+
+
+@pytest.mark.django_db
+def test_inner_run_staticfiles_handler_when_use_static_and_debug(inner_run_cmd):
+    with patch(f"{_RSP_MODULE}.USE_STATICFILES", True):
+        with patch(f"{_RSP_MODULE}.StaticFilesHandler") as mock_static:
+            mock_static.return_value = MagicMock()
+            with override_settings(DEBUG=True):
+                _run_inner(inner_run_cmd, extra_opts={
+                    "use_static_handler": True,
+                    "insecure_serving": False,
+                })
+    mock_static.assert_called_once()
+
+
+@pytest.mark.django_db
+def test_inner_run_no_staticfiles_handler_when_not_debug(inner_run_cmd):
+    with patch(f"{_RSP_MODULE}.USE_STATICFILES", True):
+        with patch(f"{_RSP_MODULE}.StaticFilesHandler") as mock_static:
+            with override_settings(DEBUG=False):
+                _run_inner(inner_run_cmd, extra_opts={
+                    "use_static_handler": True,
+                    "insecure_serving": False,
+                })
+    mock_static.assert_not_called()
