@@ -2613,3 +2613,148 @@ class TestSQLDiffBaseFindIndexMissingInModel:
         assert len(diffs) == 1
         assert diffs[0][0] == "index-missing-in-model"
         assert diffs[0][1][1] == "extra_idx"
+
+
+# ---- Tests for base SQLDiff.find_index_missing_in_db ----
+
+def _make_field_for_index_db(attname, db_index=False, db_type_result="integer", db_column=None):
+    field = MagicMock()
+    field.db_column = db_column
+    field.attname = attname
+    field.db_index = db_index
+    field.db_type = MagicMock(return_value=db_type_result)
+    return field
+
+
+@pytest.mark.django_db
+class TestSQLDiffBaseFindIndexMissingInDb:
+    """Tests for base SQLDiff.find_index_missing_in_db (lines 588-638)."""
+
+    def test_no_fields_no_differences(self):
+        diff = _make_generic_diff()
+        meta = _make_base_meta()
+        with patch("django_extensions.management.commands.sqldiff.all_local_fields", return_value=[]):
+            with patch.object(diff, "get_index_together", return_value=[]):
+                diff.find_index_missing_in_db(meta, {}, {}, "test_table")
+        assert diff.differences[0][2] == []
+
+    def test_field_without_db_index_no_difference(self):
+        diff = _make_generic_diff()
+        meta = _make_base_meta()
+        field = _make_field_for_index_db("col1", db_index=False)
+        with patch("django_extensions.management.commands.sqldiff.all_local_fields", return_value=[field]):
+            with patch.object(diff, "get_index_together", return_value=[]):
+                diff.find_index_missing_in_db(meta, {}, {}, "test_table")
+        assert diff.differences[0][2] == []
+
+    def test_db_index_field_present_in_table_indexes_no_difference(self):
+        diff = _make_generic_diff()
+        meta = _make_base_meta()
+        field = _make_field_for_index_db("col1", db_index=True)
+        with patch("django_extensions.management.commands.sqldiff.all_local_fields", return_value=[field]):
+            with patch.object(diff, "get_index_together", return_value=[]):
+                diff.find_index_missing_in_db(meta, {"col1": {}}, {}, "test_table")
+        assert diff.differences[0][2] == []
+
+    def test_db_index_field_missing_in_table_indexes_adds_difference(self):
+        diff = _make_generic_diff()
+        meta = _make_base_meta()
+        field = _make_field_for_index_db("col1", db_index=True, db_type_result="integer")
+        with patch("django_extensions.management.commands.sqldiff.all_local_fields", return_value=[field]):
+            with patch.object(diff, "get_index_together", return_value=[]):
+                diff.find_index_missing_in_db(meta, {}, {}, "test_table")
+        diffs = diff.differences[0][2]
+        assert len(diffs) == 1
+        assert diffs[0][0] == "index-missing-in-db"
+        assert diffs[0][1][0] == "test_table"
+        assert diffs[0][1][1] == ["col1"]
+
+    def test_varchar_field_missing_in_table_indexes_adds_two_differences(self):
+        diff = _make_generic_diff()
+        meta = _make_base_meta()
+        field = _make_field_for_index_db("name", db_index=True, db_type_result="varchar(100)")
+        with patch("django_extensions.management.commands.sqldiff.all_local_fields", return_value=[field]):
+            with patch.object(diff, "get_index_together", return_value=[]):
+                diff.find_index_missing_in_db(meta, {}, {}, "test_table")
+        diffs = diff.differences[0][2]
+        assert len(diffs) == 2
+        assert diffs[0][0] == "index-missing-in-db"
+        assert diffs[1][0] == "index-missing-in-db"
+        assert diffs[1][1][3] == " varchar_pattern_ops"
+
+    def test_text_field_missing_in_table_indexes_adds_two_differences(self):
+        diff = _make_generic_diff()
+        meta = _make_base_meta()
+        field = _make_field_for_index_db("body", db_index=True, db_type_result="text")
+        with patch("django_extensions.management.commands.sqldiff.all_local_fields", return_value=[field]):
+            with patch.object(diff, "get_index_together", return_value=[]):
+                diff.find_index_missing_in_db(meta, {}, {}, "test_table")
+        diffs = diff.differences[0][2]
+        assert len(diffs) == 2
+        assert diffs[0][0] == "index-missing-in-db"
+        assert diffs[1][0] == "index-missing-in-db"
+        assert diffs[1][1][3] == " text_pattern_ops"
+
+    def test_db_column_used_when_set(self):
+        diff = _make_generic_diff()
+        meta = _make_base_meta()
+        field = _make_field_for_index_db("attname_col", db_index=True, db_type_result="integer", db_column="custom_col")
+        with patch("django_extensions.management.commands.sqldiff.all_local_fields", return_value=[field]):
+            with patch.object(diff, "get_index_together", return_value=[]):
+                diff.find_index_missing_in_db(meta, {}, {}, "test_table")
+        diffs = diff.differences[0][2]
+        assert len(diffs) == 1
+        assert diffs[0][1][1] == ["custom_col"]
+
+    def test_index_together_already_in_db_no_difference(self):
+        diff = _make_generic_diff()
+        meta = _make_base_meta()
+        columns = ("first_name", "last_name")
+        constraints = {
+            "name_idx": _make_index_constraint(list(columns), index=True, unique=False)
+        }
+        with patch("django_extensions.management.commands.sqldiff.all_local_fields", return_value=[]):
+            with patch.object(diff, "get_index_together", return_value=[columns]):
+                diff.find_index_missing_in_db(meta, {}, constraints, "test_table")
+        assert diff.differences[0][2] == []
+
+    def test_index_together_not_in_db_adds_difference(self):
+        diff = _make_generic_diff()
+        meta = _make_base_meta()
+        columns = ("first_name", "last_name")
+        with patch("django_extensions.management.commands.sqldiff.all_local_fields", return_value=[]):
+            with patch.object(diff, "get_index_together", return_value=[columns]):
+                diff.find_index_missing_in_db(meta, {}, {}, "test_table")
+        diffs = diff.differences[0][2]
+        assert len(diffs) == 1
+        assert diffs[0][0] == "index-missing-in-db"
+        assert diffs[0][1][0] == "test_table"
+        assert diffs[0][1][1] == columns
+
+    def test_meta_index_present_in_constraints_no_difference(self):
+        diff = _make_generic_diff()
+        idx = MagicMock()
+        idx.name = "my_named_idx"
+        idx.fields = ["col1"]
+        meta = _make_base_meta()
+        meta.indexes = [idx]
+        constraints = {"my_named_idx": _make_index_constraint(["col1"], index=True)}
+        with patch("django_extensions.management.commands.sqldiff.all_local_fields", return_value=[]):
+            with patch.object(diff, "get_index_together", return_value=[]):
+                diff.find_index_missing_in_db(meta, {}, constraints, "test_table")
+        assert diff.differences[0][2] == []
+
+    def test_meta_index_missing_in_constraints_adds_difference(self):
+        diff = _make_generic_diff()
+        idx = MagicMock()
+        idx.name = "missing_idx"
+        idx.fields = ["col1"]
+        meta = _make_base_meta()
+        meta.indexes = [idx]
+        with patch("django_extensions.management.commands.sqldiff.all_local_fields", return_value=[]):
+            with patch.object(diff, "get_index_together", return_value=[]):
+                diff.find_index_missing_in_db(meta, {}, {}, "test_table")
+        diffs = diff.differences[0][2]
+        assert len(diffs) == 1
+        assert diffs[0][0] == "index-missing-in-db"
+        assert diffs[0][1][2] == "missing_idx"
