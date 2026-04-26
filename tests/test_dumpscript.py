@@ -518,6 +518,57 @@ def test_get_attribute_value_fk_do_later():
         get_attribute_value(item, field, context, skip_autofield=False, force=False)
 
 
+def test_get_attribute_value_fk_variable_name_none_raises_skip_value():
+    # Line 784: key in context but variable_name is None → SkipValue
+    fk_value = MagicMock()
+    fk_value.__class__.__name__ = "Group"
+    fk_value._meta.pk.name = "id"
+    fk_value.id = 7
+
+    field = MagicMock(spec=ForeignKey)
+    field.name = "group"
+    field.remote_field = MagicMock()
+    field.remote_field.model = Group  # Not ContentType
+
+    item = MagicMock()
+    item.group = fk_value
+
+    context = {
+        "__available_models": set(),
+        "Group_7": None,  # variable_name is None → should raise SkipValue
+    }
+    with pytest.raises(SkipValue):
+        get_attribute_value(item, field, context, skip_autofield=False)
+
+
+def test_get_attribute_value_fk_not_in_available_models_returns_locator():
+    # Lines 788-790: key not in context, class not in available_models → orm_item_locator
+    fk_value = MagicMock()
+    fk_value.__class__.__name__ = "Group"
+    fk_value._meta.pk.name = "id"
+    fk_value.id = 8
+    fk_value._meta.object_name = "Group"
+    fk_value.__module__ = "django.contrib.auth.models"
+
+    field = MagicMock(spec=ForeignKey)
+    field.name = "group"
+    field.remote_field = MagicMock()
+    field.remote_field.model = Group  # Not ContentType
+
+    item = MagicMock()
+    item.group = fk_value
+
+    context = {
+        "__available_models": set(),  # fk_value.__class__ not in here
+        "__extra_imports": {},
+    }
+    with patch("django_extensions.management.commands.dumpscript.orm_item_locator", return_value="mocked_locator"):
+        result = get_attribute_value(item, field, context, skip_autofield=False)
+
+    assert result == "mocked_locator"
+    assert context["__extra_imports"].get("Group") == "django.contrib.auth.models"
+
+
 # ---------------------------------------------------------------------------
 # orm_item_locator
 # ---------------------------------------------------------------------------
