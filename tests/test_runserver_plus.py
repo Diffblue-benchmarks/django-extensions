@@ -1325,3 +1325,80 @@ def test_handle_truncate_sql_nonzero_passed_through(command):
         command.handle(**{**_HANDLE_BASE_OPTS, "truncate_sql": 100})
     call_kwargs = mock_patch.call_args[1]
     assert call_kwargs["truncate"] == 100
+
+
+# ---------------------------------------------------------------------------
+# WrappedReloaderLoop.trigger_reload
+# ---------------------------------------------------------------------------
+
+try:
+    from werkzeug import _reloader as _werkzeug_reloader
+
+    _WrappedReloaderLoop = _werkzeug_reloader.reloader_loops.get("stat")
+    _HAS_WRAPPED_RELOADER = _WrappedReloaderLoop is not None and _WrappedReloaderLoop.__name__ == "WrappedReloaderLoop"
+except Exception:
+    _HAS_WRAPPED_RELOADER = False
+    _WrappedReloaderLoop = None
+
+
+@pytest.fixture
+def wrapped_reloader_instance():
+    """Return a WrappedReloaderLoop instance with template file scanning patched out."""
+    with patch(
+        "django_extensions.management.commands.runserver_plus.get_all_template_files",
+        return_value=set(),
+    ):
+        instance = _WrappedReloaderLoop()
+    return instance
+
+
+@pytest.mark.skipif(not _HAS_WRAPPED_RELOADER, reason="werkzeug not available")
+def test_trigger_reload_calls_super_when_no_handler_returns_truthy(wrapped_reloader_instance):
+    base_cls = _WrappedReloaderLoop.__bases__[0]
+    with patch(
+        "django_extensions.management.commands.runserver_plus.file_changed"
+    ) as mock_signal, \
+         patch.object(base_cls, "trigger_reload") as mock_super_reload:
+        mock_signal.send.return_value = [(None, False), (None, None)]
+
+        wrapped_reloader_instance.trigger_reload("/some/file.py")
+
+    mock_signal.send.assert_called_once()
+    call_kwargs = mock_signal.send.call_args
+    assert call_kwargs.kwargs["file_path"].name == "file.py"
+    mock_super_reload.assert_called_once_with("/some/file.py")
+
+
+@pytest.mark.skipif(not _HAS_WRAPPED_RELOADER, reason="werkzeug not available")
+def test_trigger_reload_logs_and_registers_when_handler_returns_truthy(wrapped_reloader_instance):
+    with patch(
+        "django_extensions.management.commands.runserver_plus.file_changed"
+    ) as mock_signal, \
+         patch.object(wrapped_reloader_instance, "register_file_changed") as mock_register, \
+         patch("django_extensions.management.commands.runserver_plus._log") as mock_log:
+        mock_signal.send.return_value = [(None, True)]
+
+        wrapped_reloader_instance.trigger_reload("/some/template.html")
+
+    mock_register.assert_called_once_with("/some/template.html")
+    mock_log.assert_called_once()
+    log_args = mock_log.call_args[0]
+    assert log_args[0] == "info"
+    assert "/some/template.html" in log_args[1]
+
+
+@pytest.mark.skipif(not _HAS_WRAPPED_RELOADER, reason="werkzeug not available")
+def test_trigger_reload_passes_path_object_to_file_changed(wrapped_reloader_instance):
+    from pathlib import Path
+
+    with patch(
+        "django_extensions.management.commands.runserver_plus.file_changed"
+    ) as mock_signal, \
+         patch.object(_WrappedReloaderLoop.__bases__[0], "trigger_reload"):
+        mock_signal.send.return_value = []
+
+        wrapped_reloader_instance.trigger_reload("/some/path/module.py")
+
+    _, kwargs = mock_signal.send.call_args
+    assert isinstance(kwargs["file_path"], Path)
+    assert kwargs["file_path"] == Path("/some/path/module.py")
