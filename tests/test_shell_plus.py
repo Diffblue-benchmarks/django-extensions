@@ -1,5 +1,6 @@
 import os
 import sys
+import types
 import pytest
 from unittest.mock import patch, MagicMock, call
 from django.core.management import CommandParser
@@ -494,6 +495,26 @@ class TestCommandGetIpython:
             with patch("django_extensions.management.commands.shell_plus.import_objects", return_value={}):
                 result = cmd.get_ipython({})
         assert callable(result) or isinstance(result, str)
+
+    def test_run_ipython_legacy_ipshell_called(self):
+        # Covers lines 510-513: the inner run_ipython for IPython < 0.11 (IPShell path)
+        cmd = Command()
+        # A plain module with no start_ipython causes "from IPython import start_ipython" to raise ImportError
+        mock_ipython_mod = types.ModuleType("IPython")
+        mock_ipshell_instance = MagicMock()
+        mock_ipshell_class = MagicMock(return_value=mock_ipshell_instance)
+        mock_ipython_shell_mod = types.ModuleType("IPython.Shell")
+        mock_ipython_shell_mod.IPShell = mock_ipshell_class
+
+        imported_objects = {"some_model": object()}
+        with patch.dict("sys.modules", {"IPython": mock_ipython_mod, "IPython.Shell": mock_ipython_shell_mod}):
+            with patch("django_extensions.management.commands.shell_plus.import_objects", return_value=imported_objects):
+                run_fn = cmd.get_ipython({})
+                assert callable(run_fn)
+                run_fn()
+
+        mock_ipshell_class.assert_called_once_with(argv=[], user_ns=imported_objects)
+        mock_ipshell_instance.mainloop.assert_called_once()
 
 
 # ---------------------------------------------------------------------------
