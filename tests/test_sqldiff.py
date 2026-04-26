@@ -606,6 +606,65 @@ class TestSqliteFindUniqueMissingInDb:
         # Should complete without error
 
 
+# ---- Tests for find_unique_missing_in_model ----
+
+@pytest.mark.django_db
+class TestFindUniqueMissingInModel:
+    def _make_diff(self):
+        diff = make_sqldiff()
+        diff.add_app_model_marker("testapp", "TestModel")
+        return diff
+
+    def _make_meta(self):
+        meta = MagicMock()
+        meta.proxy = False
+        meta.local_fields = []
+        meta.unique_together = []
+        meta.constraints = []
+        return meta
+
+    def test_single_col_field_none_adds_difference(self):
+        # Line 579 (pass) + line 586: column not in model fields -> add_difference
+        diff = self._make_diff()
+        meta = self._make_meta()
+        constraint = {"columns": ["nonexistent_col"], "unique": True, "index": False}
+        with patch("django_extensions.management.commands.sqldiff.all_local_fields", return_value=[]):
+            with patch.object(diff, "get_unique_together", return_value=[]):
+                diff.find_unique_missing_in_model(meta, {}, {"uq_nonexistent": constraint}, "test_table")
+        diffs = diff.differences[0][2]
+        assert len(diffs) == 1
+        assert diffs[0][0] == "unique-missing-in-model"
+        assert diffs[0][1][0] == "test_table"
+        assert diffs[0][1][1] == "uq_nonexistent"
+
+    def test_multi_col_in_unique_together_is_skipped(self):
+        # Lines 583-584: multi-column constraint found in unique_together -> skip
+        diff = self._make_diff()
+        meta = self._make_meta()
+        field1 = _make_mock_field("first_name")
+        field2 = _make_mock_field("last_name")
+        constraint = {"columns": ["first_name", "last_name"], "unique": True, "index": False}
+        with patch("django_extensions.management.commands.sqldiff.all_local_fields", return_value=[field1, field2]):
+            with patch.object(diff, "get_unique_together", return_value=[("first_name", "last_name")]):
+                diff.find_unique_missing_in_model(meta, {}, {"uq_name": constraint}, "test_table")
+        assert diff.differences[0][2] == []
+
+    def test_multi_col_not_in_unique_together_adds_difference(self):
+        # Line 583 + 586: multi-column constraint NOT in unique_together -> add_difference
+        diff = self._make_diff()
+        meta = self._make_meta()
+        field1 = _make_mock_field("first_name")
+        field2 = _make_mock_field("last_name")
+        constraint = {"columns": ["first_name", "last_name"], "unique": True, "index": False}
+        with patch("django_extensions.management.commands.sqldiff.all_local_fields", return_value=[field1, field2]):
+            with patch.object(diff, "get_unique_together", return_value=[]):
+                diff.find_unique_missing_in_model(meta, {}, {"uq_missing": constraint}, "test_table")
+        diffs = diff.differences[0][2]
+        assert len(diffs) == 1
+        assert diffs[0][0] == "unique-missing-in-model"
+        assert diffs[0][1][1] == "uq_missing"
+
+
 # ---- Tests for print_diff ----
 
 class TestPrintDiff:
