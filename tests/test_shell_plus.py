@@ -516,6 +516,72 @@ class TestCommandGetIpython:
         mock_ipshell_class.assert_called_once_with(argv=[], user_ns=imported_objects)
         mock_ipshell_instance.mainloop.assert_called_once()
 
+    def test_run_ipython_calls_start_ipython_with_imported_objects(self):
+        # Covers lines 492, 493, 496: the body of run_ipython when IPython is available
+        cmd = Command()
+        mock_start_ipython = MagicMock()
+        mock_ipython_mod = MagicMock()
+        mock_ipython_mod.start_ipython = mock_start_ipython
+
+        imported_objects = {"MyModel": object()}
+        options = {"dont_load": [], "quiet_load": False}
+
+        with patch.dict("sys.modules", {"IPython": mock_ipython_mod}):
+            with patch("django_extensions.management.commands.shell_plus.import_objects", return_value=imported_objects):
+                run_fn = cmd.get_ipython(options)
+                assert callable(run_fn)
+                run_fn()
+
+        mock_start_ipython.assert_called_once()
+        call_kwargs = mock_start_ipython.call_args
+        assert call_kwargs.kwargs.get("user_ns") == imported_objects or call_kwargs[1].get("user_ns") == imported_objects
+
+    def test_run_ipython_uses_extra_args_when_set(self):
+        # Covers line 493: extra_args branch (self.extra_args is set)
+        cmd = Command()
+        cmd.extra_args = ["--no-banner"]
+        mock_start_ipython = MagicMock()
+        mock_ipython_mod = MagicMock()
+        mock_ipython_mod.start_ipython = mock_start_ipython
+
+        imported_objects = {}
+        options = {"dont_load": [], "quiet_load": False}
+
+        with patch.dict("sys.modules", {"IPython": mock_ipython_mod}):
+            with patch("django_extensions.management.commands.shell_plus.import_objects", return_value=imported_objects):
+                run_fn = cmd.get_ipython(options)
+                assert callable(run_fn)
+                run_fn()
+
+        mock_start_ipython.assert_called_once()
+        call_kwargs = mock_start_ipython.call_args
+        argv_arg = call_kwargs.kwargs.get("argv") or call_kwargs[1].get("argv")
+        assert argv_arg == ["--no-banner"]
+
+    def test_run_ipython_uses_get_ipython_arguments_when_no_extra_args(self):
+        # Covers line 493: get_ipython_arguments branch (self.extra_args is None)
+        cmd = Command()
+        cmd.extra_args = None
+        mock_start_ipython = MagicMock()
+        mock_ipython_mod = MagicMock()
+        mock_ipython_mod.start_ipython = mock_start_ipython
+
+        imported_objects = {}
+        options = {"dont_load": [], "quiet_load": False}
+
+        with patch.dict("sys.modules", {"IPython": mock_ipython_mod}):
+            with patch("django_extensions.management.commands.shell_plus.import_objects", return_value=imported_objects):
+                with patch.object(cmd, "get_ipython_arguments", return_value=["--from-settings"]) as mock_get_args:
+                    run_fn = cmd.get_ipython(options)
+                    assert callable(run_fn)
+                    run_fn()
+
+        mock_get_args.assert_called_once_with(options)
+        mock_start_ipython.assert_called_once()
+        call_kwargs = mock_start_ipython.call_args
+        argv_arg = call_kwargs.kwargs.get("argv") or call_kwargs[1].get("argv")
+        assert argv_arg == ["--from-settings"]
+
 
 # ---------------------------------------------------------------------------
 # Command.get_ptpython (ImportError path)
