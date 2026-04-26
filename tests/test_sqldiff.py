@@ -991,3 +991,51 @@ class TestFindDifferences:
             diff.find_differences()
 
         assert diff.has_differences is not None
+
+
+# ---- Tests for Command.execute ----
+
+class TestCommandExecute:
+    def test_execute_success_calls_super(self):
+        cmd = Command()
+        with patch("django.core.management.BaseCommand.execute") as mock_super:
+            mock_super.return_value = None
+            cmd.execute(traceback=False)
+            mock_super.assert_called_once()
+
+    def test_execute_command_error_with_traceback_reraises(self):
+        from django.core.management import CommandError
+        cmd = Command()
+        with patch("django.core.management.BaseCommand.execute", side_effect=CommandError("oops")):
+            with pytest.raises(CommandError):
+                cmd.execute(traceback=True)
+
+    def test_execute_command_error_no_traceback_writes_stderr_and_exits(self):
+        from django.core.management import CommandError
+        cmd = Command()
+        cmd.stderr = MagicMock()
+        with patch("django.core.management.BaseCommand.execute", side_effect=CommandError("bad thing")):
+            with pytest.raises(SystemExit) as exc_info:
+                cmd.execute(traceback=False)
+        assert exc_info.value.code == 2
+        cmd.stderr.write.assert_called_once()
+        written = cmd.stderr.write.call_args[0][0]
+        assert "CommandError" in written
+        assert "bad thing" in written
+
+    def test_execute_command_error_no_traceback_no_stderr_attr_creates_wrapper(self):
+        from django.core.management import CommandError
+        from django.core.management.base import OutputWrapper
+        cmd = Command()
+        # Remove stderr attribute to force OutputWrapper creation path
+        if hasattr(cmd, "stderr"):
+            del cmd.stderr
+        with patch("django.core.management.BaseCommand.execute", side_effect=CommandError("no stderr")):
+            with patch.object(OutputWrapper, "write") as mock_write:
+                with pytest.raises(SystemExit) as exc_info:
+                    cmd.execute(traceback=False)
+        assert exc_info.value.code == 2
+        mock_write.assert_called_once()
+        written = mock_write.call_args[0][0]
+        assert "CommandError" in written
+        assert "no stderr" in written
