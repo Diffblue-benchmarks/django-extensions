@@ -637,3 +637,167 @@ class TestCommandRenderOutputPydot:
         ):
             cmd.render_output_pydot("digraph {}", outputfile=output_file)
             mock_graph.write.assert_called_once_with(output_file, format="raw")
+
+
+class TestCommandHandleUncoveredBranches:
+    """Tests targeting uncovered lines in Command.handle."""
+
+    def _make_mock_model_graph(self):
+        mock_graph_instance = MagicMock()
+        mock_graph_instance.get_graph_data.return_value = {"graphs": []}
+        return mock_graph_instance
+
+    def test_handle_default_dot_output_no_outputfile_no_format(self, settings):
+        """Line 317: default to dot when no outputfile and no explicit format option."""
+        if hasattr(settings, "GRAPH_MODELS"):
+            del settings.GRAPH_MODELS
+        settings.BASE_DIR = tempfile.mkdtemp()
+
+        with patch(
+            "django_extensions.management.commands.graph_models.ModelGraph"
+        ) as mock_mg, patch(
+            "django_extensions.management.commands.graph_models.generate_dot",
+            return_value="digraph {}",
+        ), patch(
+            "django_extensions.management.commands.graph_models.loader"
+        ) as mock_loader:
+            mock_mg.return_value = self._make_mock_model_graph()
+            mock_loader.get_template.return_value = MagicMock()
+
+            out = StringIO()
+            call_command("graph_models", "auth", stdout=out)
+            assert "digraph" in out.getvalue()
+
+    def test_handle_pygraphviz_selected_for_image_outputfile(self, settings, tmp_path):
+        """Line 323: output set to pygraphviz when outputfile has image ext and HAS_PYGRAPHVIZ."""
+        if hasattr(settings, "GRAPH_MODELS"):
+            del settings.GRAPH_MODELS
+        settings.BASE_DIR = str(tmp_path)
+        output_file = str(tmp_path / "out.png")
+
+        with patch(
+            "django_extensions.management.commands.graph_models.ModelGraph"
+        ) as mock_mg, patch(
+            "django_extensions.management.commands.graph_models.generate_dot",
+            return_value="digraph {}",
+        ), patch(
+            "django_extensions.management.commands.graph_models.loader"
+        ) as mock_loader, patch(
+            "django_extensions.management.commands.graph_models.HAS_PYGRAPHVIZ",
+            True,
+        ), patch(
+            "django_extensions.management.commands.graph_models.Command.render_output_pygraphviz",
+            return_value=None,
+        ) as mock_render:
+            mock_mg.return_value = self._make_mock_model_graph()
+            mock_loader.get_template.return_value = MagicMock()
+
+            call_command("graph_models", "auth", outputfile=output_file)
+            assert mock_render.called
+
+    def test_handle_pydot_selected_when_no_pygraphviz(self, settings, tmp_path):
+        """Line 325: output set to pydot when outputfile has image ext, no pygraphviz, but pydot."""
+        if hasattr(settings, "GRAPH_MODELS"):
+            del settings.GRAPH_MODELS
+        settings.BASE_DIR = str(tmp_path)
+        output_file = str(tmp_path / "out.png")
+
+        with patch(
+            "django_extensions.management.commands.graph_models.ModelGraph"
+        ) as mock_mg, patch(
+            "django_extensions.management.commands.graph_models.generate_dot",
+            return_value="digraph {}",
+        ), patch(
+            "django_extensions.management.commands.graph_models.loader"
+        ) as mock_loader, patch(
+            "django_extensions.management.commands.graph_models.HAS_PYGRAPHVIZ",
+            False,
+        ), patch(
+            "django_extensions.management.commands.graph_models.HAS_PYDOT",
+            True,
+        ), patch(
+            "django_extensions.management.commands.graph_models.Command.render_output_pydot",
+            return_value=None,
+        ) as mock_render:
+            mock_mg.return_value = self._make_mock_model_graph()
+            mock_loader.get_template.return_value = MagicMock()
+
+            call_command("graph_models", "auth", outputfile=output_file)
+            assert mock_render.called
+
+    def test_handle_default_app_style_applied_when_file_exists(self, settings, tmp_path):
+        """Line 381: default .app-style.json from BASE_DIR is applied when it exists."""
+        if hasattr(settings, "GRAPH_MODELS"):
+            del settings.GRAPH_MODELS
+        settings.BASE_DIR = str(tmp_path)
+
+        default_style = tmp_path / ".app-style.json"
+        default_style.write_text(json.dumps({"auth": {"color": "green"}}))
+
+        with patch(
+            "django_extensions.management.commands.graph_models.ModelGraph"
+        ) as mock_mg, patch(
+            "django_extensions.management.commands.graph_models.generate_dot",
+            return_value="digraph {}",
+        ), patch(
+            "django_extensions.management.commands.graph_models.loader"
+        ) as mock_loader, patch(
+            "django_extensions.management.commands.graph_models.retheme",
+            return_value={"graphs": []},
+        ) as mock_retheme:
+            mock_mg.return_value = self._make_mock_model_graph()
+            mock_loader.get_template.return_value = MagicMock()
+
+            out = StringIO()
+            call_command("graph_models", "auth", dot=True, stdout=out)
+            assert mock_retheme.called
+            call_args = mock_retheme.call_args
+            assert str(default_style) in str(call_args)
+
+    def test_handle_calls_render_output_pygraphviz(self, settings, tmp_path):
+        """Line 389: render_output_pygraphviz is called when output == 'pygraphviz'."""
+        if hasattr(settings, "GRAPH_MODELS"):
+            del settings.GRAPH_MODELS
+        settings.BASE_DIR = str(tmp_path)
+        output_file = str(tmp_path / "out.png")
+
+        with patch(
+            "django_extensions.management.commands.graph_models.ModelGraph"
+        ) as mock_mg, patch(
+            "django_extensions.management.commands.graph_models.generate_dot",
+            return_value="digraph {}",
+        ), patch(
+            "django_extensions.management.commands.graph_models.loader"
+        ) as mock_loader, patch(
+            "django_extensions.management.commands.graph_models.Command.render_output_pygraphviz",
+            return_value=None,
+        ) as mock_render:
+            mock_mg.return_value = self._make_mock_model_graph()
+            mock_loader.get_template.return_value = MagicMock()
+
+            call_command("graph_models", "auth", pygraphviz=True, outputfile=output_file)
+            assert mock_render.called
+
+    def test_handle_calls_render_output_pydot(self, settings, tmp_path):
+        """Line 391: render_output_pydot is called when output == 'pydot'."""
+        if hasattr(settings, "GRAPH_MODELS"):
+            del settings.GRAPH_MODELS
+        settings.BASE_DIR = str(tmp_path)
+        output_file = str(tmp_path / "out.png")
+
+        with patch(
+            "django_extensions.management.commands.graph_models.ModelGraph"
+        ) as mock_mg, patch(
+            "django_extensions.management.commands.graph_models.generate_dot",
+            return_value="digraph {}",
+        ), patch(
+            "django_extensions.management.commands.graph_models.loader"
+        ) as mock_loader, patch(
+            "django_extensions.management.commands.graph_models.Command.render_output_pydot",
+            return_value=None,
+        ) as mock_render:
+            mock_mg.return_value = self._make_mock_model_graph()
+            mock_loader.get_template.return_value = MagicMock()
+
+            call_command("graph_models", "auth", pydot=True, outputfile=output_file)
+            assert mock_render.called
