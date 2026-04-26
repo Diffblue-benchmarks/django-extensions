@@ -1,4 +1,6 @@
 import os
+import sys
+import inspect
 import pytest
 import importlib
 from argparse import ArgumentTypeError
@@ -772,3 +774,206 @@ class TestRunScriptUncoveredLines:
                 self._run_with_mock_module(
                     cmd, mock_mod, continue_on_error=True, verbosity=0
                 )
+
+
+class TestHandleEmptyScriptsList:
+    """Cover lines 151-152: when scripts list is empty."""
+
+    def test_empty_scripts_prints_error_and_returns(self, capsys):
+        cmd = Command()
+        options = _make_handle_options(script=[])
+        result = cmd.handle(**options)
+        assert result is None
+        captured = capsys.readouterr()
+        assert "Script name required" in captured.out
+
+    def test_empty_scripts_does_not_set_exit_code(self):
+        cmd = Command()
+        options = _make_handle_options(script=[])
+        cmd.handle(**options)
+        assert cmd.last_exit_code == 0
+
+
+class TestGetDirectoryFromChdirException:
+    """Cover lines 158-159: BadCustomDirectoryException raised from get_directory_from_chdir."""
+
+    def _run_with_mock_module(self, cmd, mock_mod, **handle_kwargs):
+        mod_name = mock_mod.__name__
+        parent, _ = mod_name.rsplit(".", 1)
+        fake_import = _make_fake_import(parent, mod_name, mock_mod)
+
+        with patch("django.apps.apps.get_app_configs", return_value=[]):
+            with patch("importlib.import_module", side_effect=fake_import):
+                options = _make_handle_options(
+                    script=[mod_name],
+                    noscripts=True,
+                    infixtures=True,
+                    **handle_kwargs,
+                )
+                cmd.handle(**options)
+
+    def test_invalid_chdir_raises_bad_custom_directory_exception(self):
+        cmd = Command()
+        mock_mod = _make_mock_module("pkg.myscript")
+        with pytest.raises(BadCustomDirectoryException):
+            self._run_with_mock_module(
+                cmd, mock_mod, chdir="/nonexistent/__invalid_path_xyz__", verbosity=0
+            )
+
+    def test_invalid_runscript_chdir_setting_raises_bad_custom_directory_exception(self):
+        cmd = Command()
+        mock_mod = _make_mock_module("pkg.myscript")
+        with override_settings(RUNSCRIPT_CHDIR="/nonexistent/__invalid_setting_xyz__"):
+            with pytest.raises(BadCustomDirectoryException):
+                self._run_with_mock_module(cmd, mock_mod, verbosity=0)
+
+
+class TestSetDirectoryEachPolicy:
+    """Cover line 169: EACH dir policy uses inspect.getfile."""
+
+    def _run_with_chdir_mock(self, cmd, mock_chdir, mock_mod, **handle_kwargs):
+        mod_name = mock_mod.__name__
+        parent, _ = mod_name.rsplit(".", 1)
+        fake_import = _make_fake_import(parent, mod_name, mock_mod)
+
+        with patch("django.apps.apps.get_app_configs", return_value=[]):
+            with patch("importlib.import_module", side_effect=fake_import):
+                with patch("os.chdir", mock_chdir):
+                    options = _make_handle_options(
+                        script=[mod_name],
+                        noscripts=True,
+                        infixtures=True,
+                        verbosity=0,
+                        **handle_kwargs,
+                    )
+                    cmd.handle(**options)
+
+    def test_dir_policy_each_uses_module_file_directory(self):
+        cmd = Command()
+        mock_chdir = MagicMock()
+        mock_mod = _make_mock_module("pkg.myscript")
+        expected_dir = "/some/fake/script/dir"
+        fake_file = expected_dir + "/myscript.py"
+        with patch("inspect.getfile", return_value=fake_file):
+            self._run_with_chdir_mock(
+                cmd, mock_chdir, mock_mod, dir_policy=DirPolicyChoices.EACH
+            )
+        mock_chdir.assert_called_once_with(os.path.abspath(expected_dir))
+
+
+class TestSetDirectoryRunscriptChdirSetting:
+    """Cover line 179: set_directory falls back to settings.RUNSCRIPT_CHDIR."""
+
+    def _run_with_chdir_mock(self, cmd, mock_chdir, mock_mod, **handle_kwargs):
+        mod_name = mock_mod.__name__
+        parent, _ = mod_name.rsplit(".", 1)
+        fake_import = _make_fake_import(parent, mod_name, mock_mod)
+
+        with patch("django.apps.apps.get_app_configs", return_value=[]):
+            with patch("importlib.import_module", side_effect=fake_import):
+                with patch("os.chdir", mock_chdir):
+                    options = _make_handle_options(
+                        script=[mod_name],
+                        noscripts=True,
+                        infixtures=True,
+                        verbosity=0,
+                        **handle_kwargs,
+                    )
+                    cmd.handle(**options)
+
+    def test_runscript_chdir_setting_used_when_no_chdir_option(self, tmp_path):
+        cmd = Command()
+        mock_chdir = MagicMock()
+        mock_mod = _make_mock_module("pkg.myscript")
+        with override_settings(RUNSCRIPT_CHDIR=str(tmp_path)):
+            self._run_with_chdir_mock(cmd, mock_chdir, mock_mod)
+        mock_chdir.assert_called_once_with(os.path.abspath(str(tmp_path)))
+
+
+class TestSilentSysExit:
+    """Cover line 337: sys.exit called when silent=True, last_exit_code != 0, no running_tests."""
+
+    def _run_with_mock_module(self, cmd, mock_mod, **handle_kwargs):
+        mod_name = mock_mod.__name__
+        parent, _ = mod_name.rsplit(".", 1)
+        fake_import = _make_fake_import(parent, mod_name, mock_mod)
+
+        with patch("django.apps.apps.get_app_configs", return_value=[]):
+            with patch("importlib.import_module", side_effect=fake_import):
+                with patch("os.chdir"):
+                    options = _make_handle_options(
+                        script=[mod_name],
+                        noscripts=True,
+                        infixtures=True,
+                        **handle_kwargs,
+                    )
+                    cmd.handle(**options)
+
+    def test_silent_failure_calls_sys_exit_when_no_running_tests(self):
+        cmd = Command()
+        mock_mod = _make_mock_module("pkg.myscript", run_return=2)
+        with patch("sys.exit", side_effect=SystemExit) as mock_exit:
+            with pytest.raises(SystemExit):
+                self._run_with_mock_module(cmd, mock_mod, silent=True, verbosity=0)
+        mock_exit.assert_called_once_with(2)
+
+
+class TestFinalTypeErrorFallback:
+    """Cover lines 344-355: Django < 3.1 fallback when CommandError(returncode=...) raises TypeError."""
+
+    class _OldCommandError(Exception):
+        """Simulates pre-Django 3.1 CommandError that does not accept returncode kwarg."""
+
+    def _run_with_mock_module(self, cmd, mock_mod, **handle_kwargs):
+        mod_name = mock_mod.__name__
+        parent, _ = mod_name.rsplit(".", 1)
+        fake_import = _make_fake_import(parent, mod_name, mock_mod)
+
+        with patch("django.apps.apps.get_app_configs", return_value=[]):
+            with patch("importlib.import_module", side_effect=fake_import):
+                with patch("os.chdir"):
+                    options = _make_handle_options(
+                        script=[mod_name],
+                        noscripts=True,
+                        infixtures=True,
+                        **handle_kwargs,
+                    )
+                    cmd.handle(**options)
+
+    def test_typeerror_fallback_exit_code_1_raises_command_error(self):
+        """Lines 344, 346, 349: TypeError on CommandError(returncode=1) → fallback raises CommandError."""
+        cmd = Command()
+        OldCommandError = self._OldCommandError
+        with patch("django_extensions.management.commands.runscript.CommandError", OldCommandError):
+            with patch("django.apps.apps.get_app_configs", return_value=[]):
+                options = _make_handle_options(script=["nonexistent_script_xyz"], verbosity=0)
+                with pytest.raises(OldCommandError):
+                    cmd.handle(**options)
+        assert cmd.last_exit_code == 1
+
+    def test_typeerror_fallback_exit_code_nonone_with_running_tests_returns(self, capsys):
+        """Lines 344, 346, 352, 353, 354: exit_code != 1, prints error, running_tests → returns."""
+        cmd = Command()
+        cmd.running_tests = True
+        mock_mod = _make_mock_module("pkg.myscript", run_return=2)
+        OldCommandError = self._OldCommandError
+
+        with patch("django_extensions.management.commands.runscript.CommandError", OldCommandError):
+            result = self._run_with_mock_module(cmd, mock_mod, continue_on_error=True, verbosity=0)
+
+        assert cmd.last_exit_code == 2
+        captured = capsys.readouterr()
+        assert "An error has occurred" in captured.out
+
+    def test_typeerror_fallback_exit_code_nonone_calls_sys_exit(self):
+        """Lines 344, 346, 352, 355: exit_code != 1, no running_tests → sys.exit."""
+        cmd = Command()
+        mock_mod = _make_mock_module("pkg.myscript", run_return=2)
+        OldCommandError = self._OldCommandError
+
+        with patch("django_extensions.management.commands.runscript.CommandError", OldCommandError):
+            with patch("sys.exit", side_effect=SystemExit) as mock_exit:
+                with pytest.raises(SystemExit):
+                    self._run_with_mock_module(cmd, mock_mod, continue_on_error=True, verbosity=0)
+
+        mock_exit.assert_called_once_with(2)
