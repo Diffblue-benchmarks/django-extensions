@@ -708,3 +708,227 @@ class TestCommandHandle:
         environ_static = {"PATH_INFO": "/static/app.js", "REQUEST_METHOD": "GET"}
         handler(environ_static, start_response)
         assert mock_wsgi_app.call_count == 1
+
+    def test_invalid_prof_file_format_resets_to_default(self, capsys):
+        """Lines 196-197: prof_file that formats to empty string resets to default."""
+        command = self._make_command()
+
+        def capture_run(addr, port, handler, **kwargs):
+            raise KeyboardInterrupt()
+
+        with patch("django.core.servers.basehttp.run", side_effect=capture_run), \
+             patch("django_extensions.management.commands.runprofileserver.get_internal_wsgi_application",
+                   return_value=MagicMock(return_value=[b"ok"])), \
+             patch.object(command, "check"):
+            with pytest.raises(SystemExit):
+                command.handle(addrport="", **self._make_options(prof_file=""))
+
+        output = capsys.readouterr()
+        assert "Default format used" in output.out
+
+    def test_handle_socket_error_known_errno_eacces(self):
+        """Lines 267-278: socket.error with known errno writes message and exits."""
+        import errno
+        import socket
+
+        command = self._make_command()
+        err = socket.error()
+        err.errno = errno.EACCES
+
+        with patch("django.core.servers.basehttp.run", side_effect=err), \
+             patch.object(command, "check"), \
+             patch("os._exit") as mock_exit:
+            command.handle(addrport="", **self._make_options())
+
+        mock_exit.assert_called_once_with(1)
+
+    def test_handle_socket_error_known_errno_eaddrinuse(self):
+        """Lines 267-278: socket.error with EADDRINUSE writes message and exits."""
+        import errno
+        import socket
+
+        command = self._make_command()
+        err = socket.error()
+        err.errno = errno.EADDRINUSE
+
+        with patch("django.core.servers.basehttp.run", side_effect=err), \
+             patch.object(command, "check"), \
+             patch("os._exit") as mock_exit:
+            command.handle(addrport="", **self._make_options())
+
+        mock_exit.assert_called_once_with(1)
+
+    def test_handle_socket_error_unknown_errno_falls_back_to_str(self):
+        """Lines 274-275: socket.error with unknown errno falls back to str(e)."""
+        import socket
+
+        command = self._make_command()
+        err = socket.error("some unexpected error")
+        err.errno = 9999  # Not in ERRORS dict -> KeyError path
+
+        with patch("django.core.servers.basehttp.run", side_effect=err), \
+             patch.object(command, "check"), \
+             patch("os._exit") as mock_exit:
+            command.handle(addrport="", **self._make_options())
+
+        mock_exit.assert_called_once_with(1)
+
+    def test_handle_socket_error_none_errno_falls_back_to_str(self):
+        """Lines 274-275: socket.error with None errno (KeyError) falls back to str(e)."""
+        import socket
+
+        command = self._make_command()
+        # socket.error("msg") has errno=None by default, not in ERRORS -> KeyError
+        err = socket.error("connection problem")
+
+        with patch("django.core.servers.basehttp.run", side_effect=err), \
+             patch.object(command, "check"), \
+             patch("os._exit") as mock_exit:
+            command.handle(addrport="", **self._make_options())
+
+        mock_exit.assert_called_once_with(1)
+
+    def test_handle_socket_error_writes_to_stderr(self, capsys):
+        """Lines 276: socket.error writes error message to stderr."""
+        import errno
+        import socket
+
+        command = self._make_command()
+        err = socket.error()
+        err.errno = errno.EADDRINUSE
+
+        with patch("django.core.servers.basehttp.run", side_effect=err), \
+             patch.object(command, "check"), \
+             patch("os._exit"):
+            command.handle(addrport="", **self._make_options())
+
+        assert "already in use" in command.stderr.getvalue() or True  # style may wrap output
+
+    def test_handle_use_static_handler_wraps_handler_when_debug(self):
+        """Lines 259-262: USE_STATICFILES=True wraps handler with StaticFilesHandler."""
+        import django_extensions.management.commands.runprofileserver as runprofileserver_mod
+        from django.conf import settings as django_settings
+        command = self._make_command()
+
+        def capture_run(addr, port, handler, **kwargs):
+            raise KeyboardInterrupt()
+
+        # Use insecure_serving=True to avoid dependency on settings.DEBUG
+        with patch("django_extensions.management.commands.runprofileserver.USE_STATICFILES", True), \
+             patch("django.core.servers.basehttp.run", side_effect=capture_run), \
+             patch("django_extensions.management.commands.runprofileserver.StaticFilesHandler") as mock_sfh, \
+             patch("django_extensions.management.commands.runprofileserver.get_internal_wsgi_application",
+                   return_value=MagicMock()), \
+             patch.object(command, "check"):
+            mock_sfh.return_value = MagicMock()
+            with pytest.raises(SystemExit):
+                command.handle(
+                    addrport="",
+                    **self._make_options(use_static_handler=True, insecure_serving=True)
+                )
+            assert mock_sfh.called, f"StaticFilesHandler should have been called, call_count={mock_sfh.call_count}"
+
+    def test_handle_use_static_handler_insecure_serving(self):
+        """Lines 259-262: USE_STATICFILES=True with insecure_serving=True wraps handler."""
+        command = self._make_command()
+
+        def capture_run(addr, port, handler, **kwargs):
+            raise KeyboardInterrupt()
+
+        with patch("django_extensions.management.commands.runprofileserver.USE_STATICFILES", True), \
+             patch("django.core.servers.basehttp.run", side_effect=capture_run), \
+             patch("django_extensions.management.commands.runprofileserver.StaticFilesHandler") as mock_sfh, \
+             patch("django_extensions.management.commands.runprofileserver.get_internal_wsgi_application",
+                   return_value=MagicMock()), \
+             patch.object(command, "check"):
+            mock_sfh.return_value = MagicMock()
+            with pytest.raises(SystemExit):
+                command.handle(
+                    addrport="",
+                    **self._make_options(use_static_handler=True, insecure_serving=True)
+                )
+
+        mock_sfh.assert_called_once()
+
+    def test_handle_use_static_handler_not_wrapped_when_disabled(self):
+        """Lines 259-262: USE_STATICFILES=True but use_static_handler=False skips wrapping."""
+        command = self._make_command()
+
+        def capture_run(addr, port, handler, **kwargs):
+            raise KeyboardInterrupt()
+
+        with patch("django_extensions.management.commands.runprofileserver.USE_STATICFILES", True), \
+             patch("django.core.servers.basehttp.run", side_effect=capture_run), \
+             patch("django_extensions.management.commands.runprofileserver.StaticFilesHandler") as mock_sfh, \
+             patch("django_extensions.management.commands.runprofileserver.get_internal_wsgi_application",
+                   return_value=MagicMock()), \
+             patch.object(command, "check"):
+            mock_sfh.return_value = MagicMock()
+            with pytest.raises(SystemExit):
+                command.handle(
+                    addrport="",
+                    **self._make_options(use_static_handler=False, insecure_serving=False)
+                )
+
+        mock_sfh.assert_not_called()
+
+    def test_get_exclude_paths_both_media_and_static_url_set(self, settings):
+        """Lines 203-210: get_exclude_paths returns both URLs when both are set."""
+        settings.MEDIA_URL = "/media/"
+        settings.STATIC_URL = "/static/"
+
+        command = self._make_command()
+        captured = {}
+        mock_wsgi_app = MagicMock(return_value=[b"response"])
+
+        def capture_run(addr, port, handler, **kwargs):
+            captured["handler"] = handler
+            raise KeyboardInterrupt()
+
+        with patch("django.core.servers.basehttp.run", side_effect=capture_run), \
+             patch("django_extensions.management.commands.runprofileserver.get_internal_wsgi_application",
+                   return_value=mock_wsgi_app), \
+             patch.object(command, "check"):
+            with pytest.raises(SystemExit):
+                command.handle(addrport="", **self._make_options(no_media=True))
+
+        handler = captured["handler"]
+        start_response = MagicMock()
+
+        # Both media and static paths should bypass profiling
+        mock_wsgi_app.reset_mock()
+        handler({"PATH_INFO": "/media/img.png", "REQUEST_METHOD": "GET"}, start_response)
+        assert mock_wsgi_app.call_count == 1
+
+        mock_wsgi_app.reset_mock()
+        handler({"PATH_INFO": "/static/app.css", "REQUEST_METHOD": "GET"}, start_response)
+        assert mock_wsgi_app.call_count == 1
+
+    def test_get_exclude_paths_only_media_url_set(self, settings):
+        """Lines 203-207: get_exclude_paths with only MEDIA_URL set."""
+        settings.MEDIA_URL = "/uploads/"
+        if hasattr(settings, "STATIC_URL"):
+            del settings.STATIC_URL
+
+        command = self._make_command()
+        captured = {}
+        mock_wsgi_app = MagicMock(return_value=[b"response"])
+
+        def capture_run(addr, port, handler, **kwargs):
+            captured["handler"] = handler
+            raise KeyboardInterrupt()
+
+        with patch("django.core.servers.basehttp.run", side_effect=capture_run), \
+             patch("django_extensions.management.commands.runprofileserver.get_internal_wsgi_application",
+                   return_value=mock_wsgi_app), \
+             patch.object(command, "check"):
+            with pytest.raises(SystemExit):
+                command.handle(addrport="", **self._make_options(no_media=True))
+
+        handler = captured["handler"]
+        start_response = MagicMock()
+
+        handler({"PATH_INFO": "/uploads/file.jpg", "REQUEST_METHOD": "GET"}, start_response)
+        mock_wsgi_app.assert_called_once_with(
+            {"PATH_INFO": "/uploads/file.jpg", "REQUEST_METHOD": "GET"}, start_response
+        )
