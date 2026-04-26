@@ -881,6 +881,49 @@ class TestDatabaseSqldiffClasses:
         assert DATABASE_SQLDIFF_CLASSES["postgis"] is PostgresqlSQLDiff
 
 
+# ---- Helper for PostgresqlSQLDiff ----
+
+def make_postgresql_sqldiff():
+    opts = make_options()
+    return PostgresqlSQLDiff([], opts, stdout=io.StringIO(), stderr=io.StringIO())
+
+
+# ---- Tests for PostgresqlSQLDiff.get_field_db_type_lookup ----
+
+class TestPostgresqlSQLDiffGetFieldDbTypeLookup:
+    def test_returns_type_when_name_in_data_types_reverse_name(self):
+        diff = make_postgresql_sqldiff()
+        with patch.object(diff, "sql_to_dict", return_value=[{"typname": "_hstore"}]):
+            result = diff.get_field_db_type_lookup(999)
+        assert result == "django.contrib.postgres.fields.HStoreField"
+
+    def test_returns_none_when_name_not_in_data_types_reverse_name(self):
+        diff = make_postgresql_sqldiff()
+        with patch.object(diff, "sql_to_dict", return_value=[{"typname": "_unknown"}]):
+            result = diff.get_field_db_type_lookup(999)
+        assert result is None
+
+    def test_returns_none_on_index_error(self):
+        diff = make_postgresql_sqldiff()
+        with patch.object(diff, "sql_to_dict", return_value=[]):
+            result = diff.get_field_db_type_lookup(999)
+        assert result is None
+
+    def test_returns_none_on_key_error(self):
+        diff = make_postgresql_sqldiff()
+        with patch.object(diff, "sql_to_dict", return_value=[{}]):
+            result = diff.get_field_db_type_lookup(999)
+        assert result is None
+
+    def test_passes_type_code_to_sql_to_dict(self):
+        diff = make_postgresql_sqldiff()
+        with patch.object(diff, "sql_to_dict", return_value=[]) as mock_sql:
+            diff.get_field_db_type_lookup(42)
+        mock_sql.assert_called_once_with(
+            "SELECT typname FROM pg_type WHERE typelem=%s;", [42]
+        )
+
+
 # ---- Tests for PostgresqlSQLDiff data_types_reverse_override ----
 
 class TestPostgresqlSQLDiffGetDataTypesReverseOverride:
