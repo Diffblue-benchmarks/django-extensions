@@ -759,6 +759,209 @@ class TestCommandGetPlain:
                 result = cmd.get_plain(options)
         assert callable(result)
 
+    def test_get_plain_pythonstartup_empty_string_skipped(self):
+        # Covers line 413: continue when pythonrc is falsy (empty string)
+        cmd = Command()
+        cmd.tests_mode = False
+        options = {
+            "dont_load": [],
+            "quiet_load": False,
+            "use_pythonrc": True,
+            "no_startup": False,
+            "vi_mode": False,
+        }
+        with patch.dict(os.environ, {"PYTHONSTARTUP": ""}):
+            with patch("django_extensions.management.commands.shell_plus.import_objects", return_value={}):
+                with patch("os.path.isfile", return_value=False):
+                    result = cmd.get_plain(options)
+        assert callable(result)
+
+    def test_get_plain_pythonrc_file_executed(self):
+        # Covers lines 416-421: open existing pythonrc and exec it
+        import tempfile
+        cmd = Command()
+        cmd.tests_mode = False
+        options = {
+            "dont_load": [],
+            "quiet_load": False,
+            "use_pythonrc": True,
+            "no_startup": False,
+            "vi_mode": False,
+        }
+        with tempfile.NamedTemporaryFile(suffix=".py", mode="w", delete=False) as f:
+            f.write("x = 1\n")
+            tmppath = f.name
+        try:
+            with patch.dict(os.environ, {"PYTHONSTARTUP": tmppath}):
+                with patch("django_extensions.management.commands.shell_plus.import_objects", return_value={}):
+                    result = cmd.get_plain(options)
+            assert callable(result)
+        finally:
+            import os as _os
+            _os.unlink(tmppath)
+
+    def test_get_plain_pythonrc_exec_exception_non_tests_mode(self):
+        # Covers lines 422-424: exec raises, traceback printed, no re-raise in non-tests_mode
+        import tempfile
+        cmd = Command()
+        cmd.tests_mode = False
+        options = {
+            "dont_load": [],
+            "quiet_load": False,
+            "use_pythonrc": True,
+            "no_startup": False,
+            "vi_mode": False,
+        }
+        with tempfile.NamedTemporaryFile(suffix=".py", mode="w", delete=False) as f:
+            f.write("raise ValueError('boom')\n")
+            tmppath = f.name
+        try:
+            with patch.dict(os.environ, {"PYTHONSTARTUP": tmppath}):
+                with patch("django_extensions.management.commands.shell_plus.import_objects", return_value={}):
+                    result = cmd.get_plain(options)
+            assert callable(result)
+        finally:
+            import os as _os
+            _os.unlink(tmppath)
+
+    def test_get_plain_pythonrc_exec_exception_tests_mode_reraises(self):
+        # Covers lines 422-425: exec raises and tests_mode=True causes re-raise
+        import tempfile
+        cmd = Command()
+        cmd.tests_mode = True
+        options = {
+            "dont_load": [],
+            "quiet_load": False,
+            "use_pythonrc": True,
+            "no_startup": False,
+            "vi_mode": False,
+        }
+        with tempfile.NamedTemporaryFile(suffix=".py", mode="w", delete=False) as f:
+            f.write("raise ValueError('tests_mode_reraise')\n")
+            tmppath = f.name
+        try:
+            with patch.dict(os.environ, {"PYTHONSTARTUP": tmppath}):
+                with patch("django_extensions.management.commands.shell_plus.import_objects", return_value={}):
+                    with pytest.raises(ValueError, match="tests_mode_reraise"):
+                        cmd.get_plain(options)
+        finally:
+            import os as _os
+            _os.unlink(tmppath)
+
+    def test_get_plain_interactivehook_called(self):
+        # Covers lines 432, 439: sys.__interactivehook__ exists and is called
+        cmd = Command()
+        cmd.tests_mode = False
+        options = {
+            "dont_load": [],
+            "quiet_load": False,
+            "use_pythonrc": False,
+            "no_startup": True,
+            "vi_mode": False,
+        }
+        mock_hook = MagicMock()
+        with patch.object(sys, "__interactivehook__", mock_hook, create=True):
+            with patch("django_extensions.management.commands.shell_plus.import_objects", return_value={}):
+                result = cmd.get_plain(options)
+        assert callable(result)
+        mock_hook.assert_called_once()
+
+    def test_get_plain_interactivehook_missing(self):
+        # Covers line 435: AttributeError when sys.__interactivehook__ is absent
+        cmd = Command()
+        cmd.tests_mode = False
+        options = {
+            "dont_load": [],
+            "quiet_load": False,
+            "use_pythonrc": False,
+            "no_startup": True,
+            "vi_mode": False,
+        }
+        real_hook = getattr(sys, "__interactivehook__", None)
+        if real_hook is not None:
+            del sys.__interactivehook__
+        try:
+            with patch("django_extensions.management.commands.shell_plus.import_objects", return_value={}):
+                result = cmd.get_plain(options)
+            assert callable(result)
+        finally:
+            if real_hook is not None:
+                sys.__interactivehook__ = real_hook
+
+    def test_get_plain_interactivehook_raises_continues(self):
+        # Covers lines 443-444: hook() raises an exception, prints warning and continues
+        cmd = Command()
+        cmd.tests_mode = False
+        options = {
+            "dont_load": [],
+            "quiet_load": False,
+            "use_pythonrc": False,
+            "no_startup": True,
+            "vi_mode": False,
+        }
+        def bad_hook():
+            raise RuntimeError("hook error")
+        with patch.object(sys, "__interactivehook__", bad_hook, create=True):
+            with patch("django_extensions.management.commands.shell_plus.import_objects", return_value={}):
+                result = cmd.get_plain(options)
+        assert callable(result)
+
+    def test_get_plain_readline_import_error_ignored(self):
+        # Covers lines 449-450: readline ImportError is silently ignored
+        cmd = Command()
+        cmd.tests_mode = False
+        options = {
+            "dont_load": [],
+            "quiet_load": False,
+            "use_pythonrc": False,
+            "no_startup": True,
+            "vi_mode": False,
+        }
+        with patch.dict("sys.modules", {"readline": None, "rlcompleter": None}):
+            with patch("django_extensions.management.commands.shell_plus.import_objects", return_value={}):
+                result = cmd.get_plain(options)
+        assert callable(result)
+
+    def test_get_plain_readline_libedit_uses_bind_command(self):
+        # Covers line 461: readline with libedit doc uses "bind ^I rl_complete"
+        cmd = Command()
+        cmd.tests_mode = False
+        options = {
+            "dont_load": [],
+            "quiet_load": False,
+            "use_pythonrc": False,
+            "no_startup": True,
+            "vi_mode": False,
+        }
+        mock_readline = MagicMock()
+        mock_readline.__doc__ = "GNU readline libedit compatible"
+        mock_rlcompleter = MagicMock()
+        mock_rlcompleter.Completer.return_value = MagicMock()
+        with patch.dict("sys.modules", {"readline": mock_readline, "rlcompleter": mock_rlcompleter}):
+            with patch("django_extensions.management.commands.shell_plus.import_objects", return_value={}):
+                result = cmd.get_plain(options)
+        assert callable(result)
+        mock_readline.parse_and_bind.assert_called_with("bind ^I rl_complete")
+
+    def test_run_plain_calls_code_interact(self):
+        # Covers line 466: run_plain() calls code.interact(local=imported_objects)
+        cmd = Command()
+        cmd.tests_mode = False
+        options = {
+            "dont_load": [],
+            "quiet_load": False,
+            "use_pythonrc": False,
+            "no_startup": True,
+            "vi_mode": False,
+        }
+        imported_objects = {"x": 42}
+        mock_interact = MagicMock()
+        with patch("django_extensions.management.commands.shell_plus.import_objects", return_value=imported_objects):
+            run_fn = cmd.get_plain(options)
+        with patch("code.interact", mock_interact):
+            run_fn()
+        mock_interact.assert_called_once_with(local=imported_objects)
+
 
 # ---------------------------------------------------------------------------
 # Command.set_application_name
