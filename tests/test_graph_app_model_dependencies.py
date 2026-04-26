@@ -641,3 +641,145 @@ def test_render_output_pydot_multiple_graphs_uses_first(command):
             command.render_output_pydot("digraph {}", outputfile="out.png")
             mock_graph1.write.assert_called_once()
             mock_graph2.write.assert_not_called()
+
+
+# ──────────────────────────────────────────────
+# handle – uncovered output-detection branches
+# ──────────────────────────────────────────────
+
+@pytest.mark.django_db
+def test_handle_no_flags_no_outputfile_defaults_to_dot(command):
+    # Covers line 169: elif not outputfile → output = "dot"
+    command.handle(
+        app_label=["auth"],
+        all_applications=False,
+        pygraphviz=False,
+        pydot=False,
+        dot=False,
+        json=False,
+        outputfile="",
+        layout="dot",
+        rankdir="TB",
+        ordering=None,
+    )
+    output = command.stdout.getvalue()
+    assert "digraph app_dependencies" in output
+
+
+@pytest.mark.django_db
+def test_handle_outputfile_unrecognized_ext_uses_pygraphviz(command):
+    # Covers lines 174-175 and 216: HAS_PYGRAPHVIZ branch when outputfile has
+    # an unrecognized extension (.png) and no explicit format flag.
+    mock_render = MagicMock()
+    command.render_output_pygraphviz = mock_render
+    with patch(
+        "django_extensions.management.commands.graph_app_model_dependencies.HAS_PYGRAPHVIZ",
+        True,
+    ):
+        command.handle(
+            app_label=["auth"],
+            all_applications=False,
+            pygraphviz=False,
+            pydot=False,
+            dot=False,
+            json=False,
+            outputfile="out.png",
+            layout="dot",
+            rankdir="TB",
+            ordering=None,
+        )
+    mock_render.assert_called_once()
+
+
+@pytest.mark.django_db
+def test_handle_outputfile_unrecognized_ext_uses_pydot_when_no_pygraphviz(command):
+    # Covers lines 176-177 and 218: HAS_PYDOT branch when HAS_PYGRAPHVIZ is False.
+    mock_render = MagicMock()
+    command.render_output_pydot = mock_render
+    with patch(
+        "django_extensions.management.commands.graph_app_model_dependencies.HAS_PYGRAPHVIZ",
+        False,
+    ):
+        with patch(
+            "django_extensions.management.commands.graph_app_model_dependencies.HAS_PYDOT",
+            True,
+        ):
+            command.handle(
+                app_label=["auth"],
+                all_applications=False,
+                pygraphviz=False,
+                pydot=False,
+                dot=False,
+                json=False,
+                outputfile="out.png",
+                layout="dot",
+                rankdir="TB",
+                ordering=None,
+            )
+    mock_render.assert_called_once()
+
+
+@pytest.mark.django_db
+def test_handle_outputfile_unrecognized_ext_no_graphlib_raises(command):
+    # Covers lines 179-182: else clause when neither pygraphviz nor pydot available.
+    with patch(
+        "django_extensions.management.commands.graph_app_model_dependencies.HAS_PYGRAPHVIZ",
+        False,
+    ):
+        with patch(
+            "django_extensions.management.commands.graph_app_model_dependencies.HAS_PYDOT",
+            False,
+        ):
+            with pytest.raises(CommandError):
+                command.handle(
+                    app_label=["auth"],
+                    all_applications=False,
+                    pygraphviz=False,
+                    pydot=False,
+                    dot=False,
+                    json=False,
+                    outputfile="out.png",
+                    layout="dot",
+                    rankdir="TB",
+                    ordering=None,
+                )
+
+
+@pytest.mark.django_db
+def test_handle_explicit_pygraphviz_flag_calls_render(command):
+    # Covers line 216: explicit --pygraphviz with a valid outputfile.
+    mock_render = MagicMock()
+    command.render_output_pygraphviz = mock_render
+    command.handle(
+        app_label=["auth"],
+        all_applications=False,
+        pygraphviz=True,
+        pydot=False,
+        dot=False,
+        json=False,
+        outputfile="out.png",
+        layout="dot",
+        rankdir="TB",
+        ordering=None,
+    )
+    mock_render.assert_called_once()
+
+
+@pytest.mark.django_db
+def test_handle_explicit_pydot_flag_calls_render(command):
+    # Covers line 218: explicit --pydot with a valid outputfile.
+    mock_render = MagicMock()
+    command.render_output_pydot = mock_render
+    command.handle(
+        app_label=["auth"],
+        all_applications=False,
+        pygraphviz=False,
+        pydot=True,
+        dot=False,
+        json=False,
+        outputfile="out.png",
+        layout="dot",
+        rankdir="TB",
+        ordering=None,
+    )
+    mock_render.assert_called_once()
