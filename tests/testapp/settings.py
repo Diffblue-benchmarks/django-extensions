@@ -14,3 +14,5 @@ INSTALLED_APPS = [
 ]
 
 USE_TZ = True
+
+ROOT_URLCONF = "tests.testapp.urls"
