@@ -15,4 +15,17 @@ INSTALLED_APPS = [
 
 USE_TZ = True
 
+TEMPLATES = [
+    {
+        "BACKEND": "django.template.backends.django.DjangoTemplates",
+        "DIRS": [],
+        "APP_DIRS": False,
+        "OPTIONS": {
+            "context_processors": [],
+            "builtins": [],
+            "libraries": {},
+        },
+    }
+]
+
 ROOT_URLCONF = "tests.testapp.urls"
