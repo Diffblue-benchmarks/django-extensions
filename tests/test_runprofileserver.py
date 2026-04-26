@@ -932,3 +932,49 @@ class TestCommandHandle:
         mock_wsgi_app.assert_called_once_with(
             {"PATH_INFO": "/uploads/file.jpg", "REQUEST_METHOD": "GET"}, start_response
         )
+
+    def test_handle_use_reloader_calls_run_with_reloader(self):
+        """Lines 285-288: use_reloader=True calls run_with_reloader(inner_run)."""
+        command = self._make_command()
+
+        with patch("django.utils.autoreload.run_with_reloader") as mock_reloader, \
+             patch("django_extensions.management.commands.runprofileserver.get_internal_wsgi_application",
+                   return_value=MagicMock()), \
+             patch.object(command, "check"):
+            command.handle(addrport="", **self._make_options(use_reloader=True))
+
+        mock_reloader.assert_called_once()
+        inner_run_fn = mock_reloader.call_args[0][0]
+        assert callable(inner_run_fn)
+
+    def test_handle_use_reloader_fallback_to_autoreload_main(self):
+        """Lines 289-292: use_reloader=True falls back to autoreload.main on ImportError."""
+        import sys
+        import types
+        import django.utils
+
+        command = self._make_command()
+
+        # Create a fake autoreload module without run_with_reloader to trigger ImportError
+        # but with main() for the fallback code path
+        fake_autoreload = types.ModuleType("django.utils.autoreload")
+        fake_autoreload.main = MagicMock()
+
+        orig_sys = sys.modules.get("django.utils.autoreload")
+        orig_attr = getattr(django.utils, "autoreload", None)
+        sys.modules["django.utils.autoreload"] = fake_autoreload
+        django.utils.autoreload = fake_autoreload
+        try:
+            with patch("django_extensions.management.commands.runprofileserver.get_internal_wsgi_application",
+                       return_value=MagicMock()), \
+                 patch.object(command, "check"):
+                command.handle(addrport="", **self._make_options(use_reloader=True))
+        finally:
+            if orig_sys is not None:
+                sys.modules["django.utils.autoreload"] = orig_sys
+            if orig_attr is not None:
+                django.utils.autoreload = orig_attr
+
+        fake_autoreload.main.assert_called_once()
+        inner_run_fn = fake_autoreload.main.call_args[0][0]
+        assert callable(inner_run_fn)
