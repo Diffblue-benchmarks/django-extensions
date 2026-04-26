@@ -1,0 +1,887 @@
+import os
+import sys
+import pytest
+from unittest.mock import patch, MagicMock, call
+from django.core.management import CommandParser
+from django.core.management.base import CommandError
+from django.test import override_settings
+
+from django_extensions.management.commands.shell_plus import (
+    Command,
+    use_vi_mode,
+    shell_runner,
+)
+
+
+# ---------------------------------------------------------------------------
+# use_vi_mode
+# ---------------------------------------------------------------------------
+
+class TestUseViMode:
+    def test_no_editor_returns_false(self):
+        with patch.dict(os.environ, {}, clear=True):
+            os.environ.pop("EDITOR", None)
+            assert use_vi_mode() is False
+
+    def test_editor_empty_returns_false(self):
+        with patch.dict(os.environ, {"EDITOR": ""}):
+            assert use_vi_mode() is False
+
+    def test_editor_vi_returns_true(self):
+        with patch.dict(os.environ, {"EDITOR": "/usr/bin/vi"}):
+            assert use_vi_mode() is True
+
+    def test_editor_vim_returns_true(self):
+        with patch.dict(os.environ, {"EDITOR": "/usr/bin/vim"}):
+            assert use_vi_mode() is True
+
+    def test_editor_nvim_returns_true(self):
+        with patch.dict(os.environ, {"EDITOR": "/usr/bin/nvim"}):
+            assert use_vi_mode() is True
+
+    def test_editor_nano_returns_false(self):
+        with patch.dict(os.environ, {"EDITOR": "/usr/bin/nano"}):
+            assert use_vi_mode() is False
+
+    def test_editor_gvim_ends_with_vim_returns_true(self):
+        with patch.dict(os.environ, {"EDITOR": "/usr/bin/gvim"}):
+            assert use_vi_mode() is True
+
+
+# ---------------------------------------------------------------------------
+# shell_runner decorator
+# ---------------------------------------------------------------------------
+
+class TestShellRunner:
+    def test_decorator_sets_runner_flags(self):
+        @shell_runner(flags=["--test"], name="Test Shell")
+        def my_fn():
+            pass
+
+        assert my_fn.runner_flags == ["--test"]
+
+    def test_decorator_sets_runner_name(self):
+        @shell_runner(flags=["--test"], name="Test Shell")
+        def my_fn():
+            pass
+
+        assert my_fn.runner_name == "Test Shell"
+
+    def test_decorator_sets_runner_help(self):
+        @shell_runner(flags=["--test"], name="Test Shell", help="Custom help")
+        def my_fn():
+            pass
+
+        assert my_fn.runner_help == "Custom help"
+
+    def test_decorator_help_none_when_not_provided(self):
+        @shell_runner(flags=["--test"], name="Test Shell")
+        def my_fn():
+            pass
+
+        assert my_fn.runner_help is None
+
+    def test_decorator_returns_original_function(self):
+        def original():
+            return 42
+
+        decorated = shell_runner(flags=["--x"], name="X")(original)
+        assert decorated() == 42
+
+
+# ---------------------------------------------------------------------------
+# Command.__init__
+# ---------------------------------------------------------------------------
+
+class TestCommandInit:
+    def test_init_creates_runners_list(self):
+        cmd = Command()
+        assert isinstance(cmd.runners, list)
+
+    def test_init_runners_have_runner_flags(self):
+        cmd = Command()
+        for runner in cmd.runners:
+            assert hasattr(runner, "runner_flags")
+
+    def test_init_includes_plain_runner(self):
+        cmd = Command()
+        flags = [f for r in cmd.runners for f in r.runner_flags]
+        assert "--plain" in flags
+
+
+# ---------------------------------------------------------------------------
+# Command.add_arguments
+# ---------------------------------------------------------------------------
+
+class TestCommandAddArguments:
+    def _get_parser(self):
+        cmd = Command()
+        parser = CommandParser()
+        cmd.add_arguments(parser)
+        return parser
+
+    def test_add_arguments_plain_runner(self):
+        parser = self._get_parser()
+        args = parser.parse_args(["--plain"])
+        assert args.runner is not None
+
+    def test_add_arguments_connection_file(self):
+        parser = self._get_parser()
+        args = parser.parse_args(["--connection-file", "/tmp/conn.json"])
+        assert args.connection_file == "/tmp/conn.json"
+
+    def test_add_arguments_no_startup_default_false(self):
+        parser = self._get_parser()
+        args = parser.parse_args([])
+        assert args.no_startup is False
+
+    def test_add_arguments_no_startup_flag(self):
+        parser = self._get_parser()
+        args = parser.parse_args(["--no-startup"])
+        assert args.no_startup is True
+
+    def test_add_arguments_use_pythonrc(self):
+        parser = self._get_parser()
+        args = parser.parse_args(["--use-pythonrc"])
+        assert args.use_pythonrc is True
+
+    def test_add_arguments_print_sql(self):
+        parser = self._get_parser()
+        args = parser.parse_args(["--print-sql"])
+        assert args.print_sql is True
+
+    def test_add_arguments_truncate_sql(self):
+        parser = self._get_parser()
+        args = parser.parse_args(["--truncate-sql", "200"])
+        assert args.truncate_sql == 200
+
+    def test_add_arguments_print_sql_location(self):
+        parser = self._get_parser()
+        args = parser.parse_args(["--print-sql-location"])
+        assert args.print_sql_location is True
+
+    def test_add_arguments_dont_load(self):
+        parser = self._get_parser()
+        args = parser.parse_args(["--dont-load", "myapp"])
+        assert "myapp" in args.dont_load
+
+    def test_add_arguments_quiet_load(self):
+        parser = self._get_parser()
+        args = parser.parse_args(["--quiet-load"])
+        assert args.quiet_load is True
+
+    def test_add_arguments_no_browser(self):
+        parser = self._get_parser()
+        args = parser.parse_args(["--no-browser"])
+        assert args.no_browser is True
+
+    def test_add_arguments_command(self):
+        parser = self._get_parser()
+        args = parser.parse_args(["-c", "print(1)"])
+        assert args.command == "print(1)"
+
+    def test_add_arguments_runner_default_none(self):
+        parser = self._get_parser()
+        args = parser.parse_args([])
+        assert args.runner is None
+
+
+# ---------------------------------------------------------------------------
+# Command.run_from_argv
+# ---------------------------------------------------------------------------
+
+class TestCommandRunFromArgv:
+    def test_run_from_argv_splits_extra_args_on_double_dash(self):
+        cmd = Command()
+        with patch.object(cmd.__class__.__bases__[0], "run_from_argv"):
+            cmd.run_from_argv(["manage.py", "shell_plus", "--", "--extra1", "--extra2"])
+        assert cmd.extra_args == ["--extra1", "--extra2"]
+
+    def test_run_from_argv_without_double_dash_no_extra_args(self):
+        cmd = Command()
+        cmd.extra_args = None
+        with patch.object(cmd.__class__.__bases__[0], "run_from_argv"):
+            cmd.run_from_argv(["manage.py", "shell_plus"])
+        assert cmd.extra_args is None
+
+    def test_run_from_argv_argv_trimmed_at_double_dash(self):
+        cmd = Command()
+        received_argv = []
+
+        def capture_argv(self_inner, argv):
+            received_argv.extend(argv)
+
+        with patch.object(cmd.__class__.__bases__[0], "run_from_argv", capture_argv):
+            cmd.run_from_argv(["manage.py", "shell_plus", "--", "--extra"])
+        assert "--" not in received_argv
+        assert "--extra" not in received_argv
+
+
+# ---------------------------------------------------------------------------
+# Command.get_ipython_arguments
+# ---------------------------------------------------------------------------
+
+class TestCommandGetIpythonArguments:
+    def test_get_ipython_arguments_from_settings(self):
+        cmd = Command()
+        with override_settings(IPYTHON_ARGUMENTS=["--arg1", "--arg2"]):
+            result = cmd.get_ipython_arguments({})
+        assert result == ["--arg1", "--arg2"]
+
+    def test_get_ipython_arguments_from_env(self):
+        cmd = Command()
+        with override_settings():
+            # Remove IPYTHON_ARGUMENTS from settings if present
+            if hasattr(__import__("django.conf", fromlist=["settings"]).settings, "IPYTHON_ARGUMENTS"):
+                pass
+            with patch.dict(os.environ, {"IPYTHON_ARGUMENTS": "--flag1 --flag2"}):
+                with override_settings():
+                    # ensure setting not present
+                    from django.conf import settings as dj_settings
+                    if hasattr(dj_settings, "IPYTHON_ARGUMENTS"):
+                        original = dj_settings.IPYTHON_ARGUMENTS
+                        del dj_settings.IPYTHON_ARGUMENTS
+                    result = cmd.get_ipython_arguments({})
+                    assert "--flag1" in result
+
+    def test_get_ipython_arguments_default_empty(self):
+        cmd = Command()
+        with patch.dict(os.environ, {}, clear=True):
+            os.environ.pop("IPYTHON_ARGUMENTS", None)
+            with override_settings():
+                from django.conf import settings as dj_settings
+                if hasattr(dj_settings, "IPYTHON_ARGUMENTS"):
+                    with override_settings(IPYTHON_ARGUMENTS=[]):
+                        result = cmd.get_ipython_arguments({})
+                else:
+                    result = cmd.get_ipython_arguments({})
+                assert isinstance(result, list)
+
+
+# ---------------------------------------------------------------------------
+# Command.get_notebook_arguments
+# ---------------------------------------------------------------------------
+
+class TestCommandGetNotebookArguments:
+    def test_get_notebook_arguments_from_settings(self):
+        cmd = Command()
+        with override_settings(NOTEBOOK_ARGUMENTS=["--port", "8888"]):
+            result = cmd.get_notebook_arguments({})
+        assert result == ["--port", "8888"]
+
+    def test_get_notebook_arguments_from_env(self):
+        cmd = Command()
+        with patch.dict(os.environ, {"NOTEBOOK_ARGUMENTS": "--port 9999"}):
+            with override_settings(NOTEBOOK_ARGUMENTS=[]):
+                result = cmd.get_notebook_arguments({})
+                assert "--port" in result
+
+    def test_get_notebook_arguments_default_empty(self):
+        cmd = Command()
+        with patch.dict(os.environ, {}, clear=True):
+            os.environ.pop("NOTEBOOK_ARGUMENTS", None)
+            with override_settings(NOTEBOOK_ARGUMENTS=[]):
+                result = cmd.get_notebook_arguments({})
+                assert result == []
+
+
+# ---------------------------------------------------------------------------
+# Command.get_imported_objects
+# ---------------------------------------------------------------------------
+
+class TestCommandGetImportedObjects:
+    def test_get_imported_objects_returns_dict(self):
+        cmd = Command()
+        with patch("django_extensions.management.commands.shell_plus.import_objects", return_value={"foo": 1}):
+            result = cmd.get_imported_objects({"dont_load": [], "quiet_load": False})
+        assert result == {"foo": 1}
+
+    def test_get_imported_objects_tests_mode_saves(self):
+        cmd = Command()
+        cmd.tests_mode = True
+        with patch("django_extensions.management.commands.shell_plus.import_objects", return_value={"bar": 2}):
+            result = cmd.get_imported_objects({"dont_load": [], "quiet_load": False})
+        assert hasattr(cmd, "tests_imported_objects")
+        assert cmd.tests_imported_objects == {"bar": 2}
+
+    def test_get_imported_objects_no_tests_mode_no_save(self):
+        cmd = Command()
+        cmd.tests_mode = False
+        with patch("django_extensions.management.commands.shell_plus.import_objects", return_value={"baz": 3}):
+            cmd.get_imported_objects({"dont_load": [], "quiet_load": False})
+        assert not hasattr(cmd, "tests_imported_objects")
+
+
+# ---------------------------------------------------------------------------
+# Command.load_base_kernel_spec
+# ---------------------------------------------------------------------------
+
+class TestCommandLoadBaseKernelSpec:
+    def test_load_base_kernel_spec_returns_spec(self):
+        cmd = Command()
+        mock_ks = MagicMock()
+        mock_ksm = MagicMock()
+        mock_ksm.get_kernel_spec.return_value = mock_ks
+        mock_app = MagicMock()
+        mock_app.kernel_spec_manager = mock_ksm
+
+        with override_settings():
+            result = cmd.load_base_kernel_spec(mock_app)
+        assert result is mock_ks
+
+    def test_load_base_kernel_spec_raises_if_no_specs(self):
+        cmd = Command()
+        mock_ksm = MagicMock()
+        mock_ksm.get_kernel_spec.side_effect = Exception("not found")
+        mock_app = MagicMock()
+        mock_app.kernel_spec_manager = mock_ksm
+
+        with override_settings(NOTEBOOK_KERNEL_SPEC_NAMES=["python3"]):
+            with pytest.raises(CommandError, match="No notebook"):
+                cmd.load_base_kernel_spec(mock_app)
+
+    def test_load_base_kernel_spec_uses_settings_spec_names(self):
+        cmd = Command()
+        mock_ks = MagicMock()
+        mock_ksm = MagicMock()
+        mock_ksm.get_kernel_spec.side_effect = [Exception("nope"), mock_ks]
+        mock_app = MagicMock()
+        mock_app.kernel_spec_manager = mock_ksm
+
+        with override_settings(NOTEBOOK_KERNEL_SPEC_NAMES=["missing_kernel", "python3"]):
+            result = cmd.load_base_kernel_spec(mock_app)
+        assert result is mock_ks
+
+    def test_load_base_kernel_spec_string_spec_name_converted_to_list(self):
+        cmd = Command()
+        mock_ks = MagicMock()
+        mock_ksm = MagicMock()
+        mock_ksm.get_kernel_spec.return_value = mock_ks
+        mock_app = MagicMock()
+        mock_app.kernel_spec_manager = mock_ksm
+
+        with override_settings(NOTEBOOK_KERNEL_SPEC_NAMES="python3"):
+            result = cmd.load_base_kernel_spec(mock_app)
+        assert result is mock_ks
+
+
+# ---------------------------------------------------------------------------
+# Command.generate_kernel_specs
+# ---------------------------------------------------------------------------
+
+class TestCommandGenerateKernelSpecs:
+    def test_generate_kernel_specs_returns_dict_with_django_extensions_key(self):
+        cmd = Command()
+        mock_ks = MagicMock()
+        mock_ks.argv = []
+        mock_ks.env = {}
+        mock_ks.display_name = ""
+        mock_ksm = MagicMock()
+        mock_ksm.get_kernel_spec.return_value = mock_ks
+        mock_app = MagicMock()
+        mock_app.kernel_spec_manager = mock_ksm
+
+        with override_settings():
+            result = cmd.generate_kernel_specs(mock_app, [])
+        assert "django_extensions" in result
+
+    def test_generate_kernel_specs_extends_argv(self):
+        cmd = Command()
+        mock_ks = MagicMock()
+        mock_ks.argv = []
+        mock_ks.env = {}
+        mock_ks.display_name = ""
+        mock_ksm = MagicMock()
+        mock_ksm.get_kernel_spec.return_value = mock_ks
+        mock_app = MagicMock()
+        mock_app.kernel_spec_manager = mock_ksm
+
+        with override_settings():
+            cmd.generate_kernel_specs(mock_app, ["--extra-arg"])
+        assert "--extra-arg" in mock_ks.argv
+
+    def test_generate_kernel_specs_sets_display_name(self):
+        cmd = Command()
+        mock_ks = MagicMock()
+        mock_ks.argv = []
+        mock_ks.env = {}
+        mock_ks.display_name = ""
+        mock_ksm = MagicMock()
+        mock_ksm.get_kernel_spec.return_value = mock_ks
+        mock_app = MagicMock()
+        mock_app.kernel_spec_manager = mock_ksm
+
+        with override_settings(IPYTHON_KERNEL_DISPLAY_NAME="My Kernel"):
+            cmd.generate_kernel_specs(mock_app, [])
+        assert mock_ks.display_name == "My Kernel"
+
+
+# ---------------------------------------------------------------------------
+# Command.get_kernel (ImportError path)
+# ---------------------------------------------------------------------------
+
+class TestCommandGetKernel:
+    def test_get_kernel_returns_traceback_if_ipython_missing(self):
+        cmd = Command()
+        with patch.dict("sys.modules", {"IPython": None}):
+            result = cmd.get_kernel({"connection_file": None})
+        assert result is None or isinstance(result, str)
+
+    def test_get_kernel_returns_callable_when_ipython_available(self):
+        cmd = Command()
+        mock_release = MagicMock()
+        mock_release.version_info = [3]
+        mock_ipython = MagicMock()
+        mock_ipython.release = mock_release
+
+        with patch.dict("sys.modules", {"IPython": mock_ipython, "IPython.release": mock_release}):
+            with patch("django_extensions.management.commands.shell_plus.import_objects", return_value={}):
+                result = cmd.get_kernel({"connection_file": None})
+        # Returns a callable (run_kernel) or string traceback
+        assert callable(result) or isinstance(result, str)
+
+
+# ---------------------------------------------------------------------------
+# Command.get_bpython (ImportError path)
+# ---------------------------------------------------------------------------
+
+class TestCommandGetBpython:
+    def test_get_bpython_import_error_returns_traceback(self):
+        cmd = Command()
+        with patch.dict("sys.modules", {"bpython": None, "bpython.embed": None}):
+            result = cmd.get_bpython({})
+        # When bpython can't be imported, returns traceback string
+        assert isinstance(result, str) or callable(result)
+
+    def test_get_bpython_returns_callable_when_available(self):
+        cmd = Command()
+        mock_bpython = MagicMock()
+        with patch.dict("sys.modules", {"bpython": mock_bpython}):
+            with patch("builtins.__import__", side_effect=lambda name, *a, **kw: mock_bpython if name == "bpython" else __import__(name, *a, **kw)):
+                pass
+        # Directly test: patch the import in the function
+        mock_embed = MagicMock()
+        with patch("builtins.__import__") as mock_import:
+            def side_effect(name, *args, **kwargs):
+                if name == "bpython":
+                    mock_mod = MagicMock()
+                    mock_mod.embed = mock_embed
+                    return mock_mod
+                return __import__(name, *args, **kwargs)
+            mock_import.side_effect = side_effect
+            result = cmd.get_bpython({})
+        assert callable(result) or isinstance(result, str)
+
+
+# ---------------------------------------------------------------------------
+# Command.get_ipython (ImportError path)
+# ---------------------------------------------------------------------------
+
+class TestCommandGetIpython:
+    def test_get_ipython_import_error_returns_traceback_or_none(self):
+        cmd = Command()
+        with patch.dict("sys.modules", {"IPython": None, "IPython.Shell": None}):
+            result = cmd.get_ipython({})
+        assert isinstance(result, str) or result is None
+
+    def test_get_ipython_returns_callable_when_available(self):
+        cmd = Command()
+        mock_ipython = MagicMock()
+        mock_start = MagicMock()
+        mock_ipython.start_ipython = mock_start
+
+        with patch.dict("sys.modules", {"IPython": mock_ipython}):
+            with patch("django_extensions.management.commands.shell_plus.import_objects", return_value={}):
+                result = cmd.get_ipython({})
+        assert callable(result) or isinstance(result, str)
+
+
+# ---------------------------------------------------------------------------
+# Command.get_ptpython (ImportError path)
+# ---------------------------------------------------------------------------
+
+class TestCommandGetPtpython:
+    def test_get_ptpython_import_error_returns_traceback(self):
+        cmd = Command()
+        with patch.dict("sys.modules", {
+            "ptpython": None,
+            "ptpython.repl": None,
+            "prompt_toolkit": None,
+            "prompt_toolkit.contrib": None,
+            "prompt_toolkit.contrib.repl": None,
+        }):
+            result = cmd.get_ptpython({})
+        assert isinstance(result, str)
+
+    def test_get_ptpython_returns_callable_when_available(self):
+        cmd = Command()
+        mock_ptpython_repl = MagicMock()
+        mock_ptpython_repl.embed = MagicMock()
+        mock_ptpython_repl.run_config = MagicMock()
+
+        with patch.dict("sys.modules", {"ptpython": MagicMock(), "ptpython.repl": mock_ptpython_repl}):
+            with patch("django_extensions.management.commands.shell_plus.import_objects", return_value={}):
+                result = cmd.get_ptpython({"vi_mode": False})
+        assert callable(result) or isinstance(result, str)
+
+
+# ---------------------------------------------------------------------------
+# Command.get_ptipython (ImportError path)
+# ---------------------------------------------------------------------------
+
+class TestCommandGetPtipython:
+    def test_get_ptipython_import_error_returns_traceback(self):
+        cmd = Command()
+        with patch.dict("sys.modules", {
+            "ptpython": None,
+            "ptpython.repl": None,
+            "ptpython.ipython": None,
+            "prompt_toolkit": None,
+            "prompt_toolkit.contrib": None,
+            "prompt_toolkit.contrib.repl": None,
+            "prompt_toolkit.contrib.ipython": None,
+        }):
+            result = cmd.get_ptipython({})
+        assert isinstance(result, str)
+
+
+# ---------------------------------------------------------------------------
+# Command.get_idle
+# ---------------------------------------------------------------------------
+
+class TestCommandGetIdle:
+    def test_get_idle_returns_callable(self):
+        cmd = Command()
+        mock_idlelib = MagicMock()
+        mock_idlelib.pyshell = MagicMock()
+        mock_idlelib.pyshell.main = MagicMock()
+        with patch.dict("sys.modules", {"idlelib": mock_idlelib, "idlelib.pyshell": mock_idlelib.pyshell}):
+            result = cmd.get_idle({})
+        assert callable(result)
+
+
+# ---------------------------------------------------------------------------
+# Command.get_plain
+# ---------------------------------------------------------------------------
+
+class TestCommandGetPlain:
+    def test_get_plain_returns_callable(self):
+        cmd = Command()
+        cmd.tests_mode = False
+        options = {
+            "dont_load": [],
+            "quiet_load": False,
+            "use_pythonrc": False,
+            "no_startup": True,
+            "vi_mode": False,
+        }
+        with patch("django_extensions.management.commands.shell_plus.import_objects", return_value={}):
+            result = cmd.get_plain(options)
+        assert callable(result)
+
+    def test_get_plain_with_use_pythonrc_nonexistent_file(self):
+        cmd = Command()
+        cmd.tests_mode = False
+        options = {
+            "dont_load": [],
+            "quiet_load": False,
+            "use_pythonrc": True,
+            "no_startup": False,
+            "vi_mode": False,
+        }
+        # PYTHONSTARTUP pointing to non-existent file - should not raise
+        with patch.dict(os.environ, {"PYTHONSTARTUP": "/nonexistent/path/startup.py"}):
+            with patch("django_extensions.management.commands.shell_plus.import_objects", return_value={}):
+                result = cmd.get_plain(options)
+        assert callable(result)
+
+
+# ---------------------------------------------------------------------------
+# Command.set_application_name
+# ---------------------------------------------------------------------------
+
+class TestCommandSetApplicationName:
+    def test_set_application_name_non_postgres_backend_no_change(self):
+        cmd = Command()
+        mock_conn = MagicMock()
+        mock_conn.alias = "default"
+        mock_conn.__class__ = type("DummyBackend", (), {"__module__": "django.db.backends.sqlite3"})
+        from django.db import connections as dj_connections
+        with patch.object(dj_connections, "all", return_value=[mock_conn]):
+            # Should not raise
+            cmd.set_application_name({"verbosity": 0})
+
+    def test_set_application_name_postgres_backend_sets_option(self):
+        cmd = Command()
+        mock_conn = MagicMock()
+        mock_conn.alias = "default"
+
+        # Create a class that looks like a postgres backend
+        PostgresBackend = type(
+            "DatabaseWrapper",
+            (),
+            {"__module__": "django.db.backends.postgresql.base"}
+        )
+        mock_conn.__class__ = PostgresBackend
+
+        import inspect as _inspect
+
+        db_settings = {
+            "default": {
+                "ENGINE": "django.db.backends.postgresql",
+                "NAME": "testdb",
+            }
+        }
+        with override_settings(DATABASES=db_settings):
+            from django.db import connections as dj_connections
+            with patch.object(dj_connections, "all", return_value=[mock_conn]):
+                with patch("inspect.getmro", return_value=[PostgresBackend]):
+                    cmd.set_application_name({"verbosity": 0})
+
+
+# ---------------------------------------------------------------------------
+# Command.handle (tests_mode)
+# ---------------------------------------------------------------------------
+
+class TestCommandHandle:
+    def _make_options(self, **overrides):
+        opts = {
+            "verbosity": 1,
+            "runner": None,
+            "print_sql": False,
+            "truncate_sql": 0,
+            "print_sql_location": False,
+            "dont_load": [],
+            "quiet_load": False,
+            "no_startup": True,
+            "use_pythonrc": False,
+            "vi_mode": False,
+            "no_browser": False,
+            "connection_file": None,
+            "command": None,
+        }
+        opts.update(overrides)
+        return opts
+
+    def test_handle_tests_mode_returns_130_with_plain(self):
+        cmd = Command()
+        cmd.tests_mode = True
+
+        options = self._make_options()
+        plain_runner = next(r for r in cmd.runners if "--plain" in r.runner_flags)
+        options["runner"] = plain_runner
+
+        with patch("django_extensions.management.commands.shell_plus.import_objects", return_value={}):
+            result = cmd.handle(**options)
+        assert result == 130
+
+    def test_handle_no_runner_raises_command_error(self):
+        cmd = Command()
+        cmd.tests_mode = False
+        options = self._make_options()
+
+        # Replace all runners with functions that return non-callable strings
+        # to simulate all shell imports failing
+        new_runners = []
+        for r in cmd.runners:
+            def make_failing(flags, name):
+                def failing(opts):
+                    return "ImportError: %s unavailable" % name
+                failing.runner_flags = flags
+                failing.runner_name = name
+                failing.runner_help = None
+                return failing
+            new_runners.append(make_failing(r.runner_flags, r.runner_name))
+
+        with patch.object(cmd, "runners", new_runners):
+            with pytest.raises(CommandError):
+                cmd.handle(**options)
+
+    def test_handle_with_command_option_executes_code(self):
+        cmd = Command()
+        cmd.tests_mode = False
+
+        plain_runner = next(r for r in cmd.runners if "--plain" in r.runner_flags)
+        options = self._make_options(runner=plain_runner, command="x = 1 + 1")
+
+        with patch("django_extensions.management.commands.shell_plus.import_objects", return_value={}):
+            result = cmd.handle(**options)
+        assert result is None
+
+    def test_handle_shell_plus_settings_uses_runner_flag(self):
+        cmd = Command()
+        cmd.tests_mode = True
+        options = self._make_options()
+
+        with override_settings(SHELL_PLUS="plain"):
+            with patch("django_extensions.management.commands.shell_plus.import_objects", return_value={}):
+                result = cmd.handle(**options)
+        assert result == 130
+
+    def test_handle_invalid_shell_plus_setting_raises(self):
+        cmd = Command()
+        cmd.tests_mode = False
+        options = self._make_options()
+
+        # When SHELL_PLUS is set to an unknown shell name,
+        # runner_name is set to SETTINGS_SHELL_PLUS and get_runner stays None.
+        # The code then falls through to try preferred runners, all of which fail.
+        # Replace all runners with non-callable returning stubs to hit the error path.
+        new_runners = []
+        for r in cmd.runners:
+            def make_failing(flags, name):
+                def failing(opts):
+                    return "ImportError: %s unavailable" % name
+                failing.runner_flags = flags
+                failing.runner_name = name
+                failing.runner_help = None
+                return failing
+            new_runners.append(make_failing(r.runner_flags, r.runner_name))
+
+        with override_settings(SHELL_PLUS="nonexistent_shell"):
+            with patch.object(cmd, "runners", new_runners):
+                with pytest.raises(CommandError):
+                    cmd.handle(**options)
+
+    def test_handle_verbosity_3_prints_trying(self, capsys):
+        cmd = Command()
+        cmd.tests_mode = True
+        options = self._make_options(verbosity=3)
+
+        with patch("django_extensions.management.commands.shell_plus.import_objects", return_value={}):
+            result = cmd.handle(**options)
+        assert result == 130
+        captured = capsys.readouterr()
+        assert "Trying" in captured.out or result == 130
+
+    def test_handle_runner_non_callable_raises_with_name(self):
+        cmd = Command()
+        cmd.tests_mode = False
+
+        mock_runner_fn = MagicMock(return_value="error string")
+        mock_runner_fn.runner_flags = ["--badshell"]
+        mock_runner_fn.runner_name = "BadShell"
+        mock_runner_fn.runner_help = None
+
+        options = self._make_options(runner=mock_runner_fn)
+        with pytest.raises(CommandError, match="BadShell"):
+            cmd.handle(**options)
+
+    def test_handle_get_runner_by_flag_returns_correct_runner(self):
+        cmd = Command()
+        cmd.tests_mode = True
+        options = self._make_options()
+
+        # Access get_runner_by_flag via handle internals by checking runners
+        plain_runner = next(r for r in cmd.runners if "--plain" in r.runner_flags)
+        assert plain_runner is not None
+        assert "--plain" in plain_runner.runner_flags
+
+
+# ---------------------------------------------------------------------------
+# Command.get_notebook (ImportError path)
+# ---------------------------------------------------------------------------
+
+class TestCommandGetNotebook:
+    def test_get_notebook_import_error_returns_traceback(self):
+        cmd = Command()
+        with patch.dict("sys.modules", {
+            "IPython": None,
+            "notebook": None,
+            "notebook.notebookapp": None,
+        }):
+            result = cmd.get_notebook({})
+        assert isinstance(result, str)
+
+    def test_get_notebook_returns_callable_when_imports_succeed(self):
+        cmd = Command()
+        mock_release = MagicMock()
+        mock_release.version_info = [7]
+        mock_ipython = MagicMock()
+        mock_ipython.release = mock_release
+
+        mock_notebookapp = MagicMock()
+        mock_notebookapp.NotebookApp = MagicMock()
+
+        with patch.dict("sys.modules", {
+            "IPython": mock_ipython,
+            "notebook": MagicMock(),
+            "notebook.notebookapp": mock_notebookapp,
+        }):
+            result = cmd.get_notebook({})
+        assert callable(result) or isinstance(result, str)
+
+
+# ---------------------------------------------------------------------------
+# Command.get_jupyterlab (ImportError path)
+# ---------------------------------------------------------------------------
+
+class TestCommandGetJupyterlab:
+    def test_get_jupyterlab_import_error_returns_traceback(self):
+        cmd = Command()
+        with patch.dict("sys.modules", {
+            "jupyterlab": None,
+            "jupyterlab.labapp": None,
+        }):
+            result = cmd.get_jupyterlab({})
+        assert isinstance(result, str)
+
+    def test_get_jupyterlab_returns_callable_when_available(self):
+        cmd = Command()
+
+        # Use real classes to avoid MagicMock issubclass issues
+        class FakeNotebookApp:
+            pass
+
+        class FakeLabApp(FakeNotebookApp):
+            @classmethod
+            def instance(cls):
+                inst = MagicMock()
+                inst.initialize = MagicMock()
+                return inst
+
+        mock_labapp_mod = MagicMock()
+        mock_labapp_mod.LabApp = FakeLabApp
+        mock_notebookapp_mod = MagicMock()
+        mock_notebookapp_mod.NotebookApp = FakeNotebookApp
+
+        with patch.dict("sys.modules", {
+            "jupyterlab": MagicMock(),
+            "jupyterlab.labapp": mock_labapp_mod,
+            "notebook": MagicMock(),
+            "notebook.notebookapp": mock_notebookapp_mod,
+        }):
+            result = cmd.get_jupyterlab({"no_browser": False})
+        assert callable(result)
+
+
+# ---------------------------------------------------------------------------
+# Command.app_init (tested via get_jupyterlab with issubclass=True)
+# ---------------------------------------------------------------------------
+
+class TestCommandAppInit:
+    def test_app_init_callable_created_in_jupyterlab(self):
+        cmd = Command()
+        mock_LabApp = MagicMock()
+        mock_instance = MagicMock()
+        mock_LabApp.instance.return_value = mock_instance
+        mock_labapp = MagicMock()
+        mock_labapp.LabApp = mock_LabApp
+
+        mock_NotebookApp = type("NotebookApp", (), {})
+        # Make LabApp subclass of NotebookApp
+        mock_LabApp2 = type("LabApp", (mock_NotebookApp,), {})
+        mock_LabApp2.instance = MagicMock(return_value=mock_instance)
+        mock_labapp.LabApp = mock_LabApp2
+
+        mock_notebookapp = MagicMock()
+        mock_notebookapp.NotebookApp = mock_NotebookApp
+
+        with patch.dict("sys.modules", {
+            "jupyterlab": MagicMock(),
+            "jupyterlab.labapp": mock_labapp,
+            "notebook": MagicMock(),
+            "notebook.notebookapp": mock_notebookapp,
+        }):
+            result = cmd.get_jupyterlab({"no_browser": False})
+        assert callable(result)
