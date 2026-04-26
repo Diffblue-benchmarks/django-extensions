@@ -588,6 +588,46 @@ def test_orm_item_locator_contains_pk_name(django_db_setup):
     assert "id" in result
 
 
+def test_orm_item_locator_nested_pk():
+    # Lines 72-74: pk_value itself has _meta → while loop body executes
+    pk_mock = MagicMock()
+    pk_mock._meta.object_name = "OtherModel"
+    pk_mock._meta.pk.name = "id"
+    pk_mock.id = 5  # plain int: hasattr(5, "_meta") is False → loop stops
+
+    # Patch make_clean_dict so orm_obj.__dict__ is not accessed (avoids MagicMock internals)
+    with patch("django_extensions.management.commands.dumpscript.make_clean_dict", return_value={}):
+        orm_obj = MagicMock()
+        orm_obj._meta.object_name = "MyModel"
+        orm_obj._meta.pk.name = "fk_field"
+        orm_obj.fk_field = pk_mock
+
+        result = orm_item_locator(orm_obj)
+
+    assert "locate_object" in result
+    assert "OtherModel" in result
+    assert "MyModel" in result
+
+
+@pytest.mark.django_db
+def test_orm_item_locator_naive_datetime(django_db_setup):
+    # Line 83: naive datetime value → make_aware is called
+    naive_dt = datetime.datetime(2020, 6, 15, 10, 30, 0)
+    user = User(username="dttest", id=99, date_joined=naive_dt)
+    result = orm_item_locator(user)
+    assert "dateutil.parser.parse" in result
+
+
+@pytest.mark.django_db
+def test_orm_item_locator_non_standard_value(django_db_setup):
+    # Line 88: value is not None and not str/int/float → converted via str()
+    from decimal import Decimal
+    user = User(username="dectest", id=77)
+    user.__dict__["custom_field"] = Decimal("9.99")
+    result = orm_item_locator(user)
+    assert "9.99" in result
+
+
 # ---------------------------------------------------------------------------
 # ModelCode
 # ---------------------------------------------------------------------------
